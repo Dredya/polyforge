@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "polyforge": {
+      "command": "./target/release/polyforge",
+      "args": ["mcp"]
+    }
+  }
+}

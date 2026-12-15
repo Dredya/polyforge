@@ -1,0 +1,21 @@
+[package]
+name = "polyforge"
+description = "Headless 3D modeling for AI agents: MCP server and JSON op pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "polyforge"
+path = "src/main.rs"
+
+[dependencies]
+polyforge-mesh.workspace = true
+polyforge-edit.workspace = true
+polyforge-topo.workspace = true
+polyforge-render.workspace = true
+polyforge-io.workspace = true
+polyforge-surface.workspace = true
+polyforge-shape.workspace = true
+serde.workspace = true
+serde_json.workspace = true

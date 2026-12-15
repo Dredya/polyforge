@@ -1,0 +1,8 @@
+[package]
+name = "polyforge-surface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polyforge-mesh.workspace = true

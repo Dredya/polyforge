@@ -1,0 +1,10 @@
+[package]
+name = "polyforge-render"
+description = "Software rasterizer that turns meshes into preview PNGs for agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polyforge-mesh.workspace = true
+png.workspace = true

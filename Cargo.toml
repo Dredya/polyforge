@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+glam = { version = "0.30", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+polyforge-mesh = { path = "crates/mesh" }
+polyforge-edit = { path = "crates/edit" }
+polyforge-topo = { path = "crates/topo" }
+polyforge-render = { path = "crates/render" }
+polyforge-io = { path = "crates/io" }
+polyforge-surface = { path = "crates/surface" }
+polyforge-shape = { path = "crates/shape" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
