@@ -1,0 +1,15 @@
+[
+  {"op": "add_cylinder", "name": "Mug", "radius": 0.04, "depth": 0.1, "location": [0, 0, 0.05]},
+  {"op": "select", "faces": {"normal": [0, 0, 1]}},
+  {"op": "inset", "thickness": 0.005},
+  {"op": "extrude", "distance": -0.09},
+  {"op": "modifier_add", "type": "bevel", "width": 0.002, "segments": 2},
+  {"op": "shade", "mode": "auto"},
+  {"op": "add_sweep", "name": "Handle", "radius": 0.006, "resolution": 6,
+   "path": [[0.036, 0, 0.082], [0.062, 0, 0.078], [0.07, 0, 0.05], [0.06, 0, 0.026], [0.036, 0, 0.022]]},
+  {"op": "material", "name": "Glaze", "base_color": "#2f6f8f", "roughness": 0.25},
+  {"op": "assign_material", "object": "Mug", "material": "Glaze"},
+  {"op": "assign_material", "object": "Handle", "material": "Glaze"},
+  {"op": "render", "path": "mug.png", "views": ["front", "three_quarter"], "max_size": 512},
+  {"op": "export", "path": "mug.glb"}
+]

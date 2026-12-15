@@ -1,0 +1,13 @@
+[
+  {"op": "add_mesh", "name": "Vase",
+   "verts": [[0, 0, 0], [0.09, 0, 0], [0.11, 0, 0.06], [0.06, 0, 0.2], [0.075, 0, 0.26]],
+   "edges": [[0, 1], [1, 2], [2, 3], [3, 4]]},
+  {"op": "spin", "edges": "all", "angle": 360, "steps": 32},
+  {"op": "merge_by_distance"},
+  {"op": "modifier_add", "type": "solidify", "thickness": 0.004},
+  {"op": "shade", "mode": "auto"},
+  {"op": "material", "name": "Clay", "base_color": "#b5651d", "roughness": 0.7},
+  {"op": "assign_material", "material": "Clay"},
+  {"op": "render", "path": "vase.png", "views": ["front", "three_quarter"], "max_size": 512},
+  {"op": "export", "path": "vase.glb"}
+]

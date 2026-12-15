@@ -1,0 +1,10 @@
+[package]
+name = "polyforge-io"
+description = "Mesh import/export: OBJ, STL, PLY, glTF (GLB)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polyforge-mesh.workspace = true
+serde_json.workspace = true
