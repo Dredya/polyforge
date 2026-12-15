@@ -5,12 +5,13 @@ summary: Getting models out - glTF for engines and the web, OBJ, STL for 3D prin
 
 # Export
 
-`{"op": "export", "path": "out/chair.glb"}` writes every visible mesh with modifiers applied.
-Pass `objects` to export a subset. The format follows the extension.
+`{"op": "export", "path": "out/chair.glb"}` writes every visible mesh with modifiers applied
+(and, for .glb, the empties and armatures). Pass `objects` to export a subset; a named empty or
+armature brings everything under it. The format follows the extension.
 
 | Format | Use | Notes |
 |---|---|---|
-| `.glb` | Godot, Unity, Unreal, three.js, Blender | materials, hierarchy-free nodes, Y-up conversion done for you |
+| `.glb` | Godot, Unity, Unreal, three.js, Blender | materials, the object hierarchy, skins and shape keys, Y-up conversion done for you, animation, and the cameras and lights named in `objects` |
 | `.obj` + `.mtl` | universal interchange | polygons kept, materials as MTL, Y up |
 | `.stl` | 3D printing | triangles only, no materials, Z up, no units |
 | `.ply` | scanning and point tools | positions and faces, Z up |
@@ -34,6 +35,19 @@ Pass `objects` to export a subset. The format follows the extension.
 - Walls at least 1–2 mm thick (`solidify` sheet parts).
 - STL has no units and slicers read millimetres. polyforge works in metres, so a 50 mm part
   modeled as 0.05 m needs `"scale": 1000` on the export.
+
+## Animation, rigs, cameras and lights
+
+GLB keeps the scene's tree: every object is a node under its parent, empties too, with its own
+keyed motion sampled once per frame of the range. Armatures become glTF skins with a node per
+bone; the skinned mesh sits at the root, as glTF expects. Shape keys become morph targets with
+their animated values. Blender imports both back as an armature and shape keys; an armature
+that skins no exported mesh comes in as empties, with the same motion. Cameras and
+lights go in when `objects` names them or a group they are under:
+`{"op": "export", "path": "out/scene.glb", "objects": ["House", "Cam", "Sun"]}`. A camera's lens
+comes back into Blender as the same mm value. The result's `notes` name what glTF can't hold,
+such as an animated boolean cutter. The other formats write the current frame only, with
+bones and shape keys applied. See `get_guide("animation")`.
 
 ## Importing
 

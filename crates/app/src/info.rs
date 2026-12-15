@@ -38,6 +38,10 @@ pub fn scene_info(s: &Scene, params: &Map<String, Value>) -> Res<String> {
         s.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "),
         p(s.cursor),
     );
+    if s.objects.iter().any(|o| !o.anim.is_empty()) {
+        let (a, b) = s.frame_range();
+        out += &format!(", frame {} of {a}..{b} at {} fps", s.timeline.frame, s.timeline.fps);
+    }
     let shown: Vec<usize> = (0..s.objects.len()).filter(|&i| query.as_ref().is_none_or(|q| s.objects[i].name.to_lowercase().contains(q))).collect();
     let boxes: Vec<_> = if fields.contains("placement") { (0..s.objects.len()).map(|i| crate::ops::world_bbox(s, i)).collect() } else { vec![] };
     for &i in shown.iter().take(limit) {
@@ -82,10 +86,11 @@ fn object_line(s: &Scene, i: usize, fields: &BTreeSet<String>, boxes: &[Option<(
             };
             parts.push(ground);
         }
+        let local = if o.parent.is_some() { " (relative to parent)" } else { "" };
         if o.rotation != V3::ZERO {
-            parts.push(format!("rotation {}°", p(o.rotation)));
+            parts.push(format!("rotation {}°{local}", p(o.rotation)));
         }
-        if o.scale != V3::ONE {
+        if (o.scale - V3::ONE).abs().max_element() > 1e-9 {
             parts.push(format!("scale {} (not applied)", p(o.scale)));
         }
     }
@@ -101,6 +106,45 @@ fn object_line(s: &Scene, i: usize, fields: &BTreeSet<String>, boxes: &[Option<(
         if let Data::Camera { lens } = o.data {
             parts.push(format!("lens {lens} mm{}", if s.camera.as_deref() == Some(&o.name) { ", scene camera" } else { "" }));
         }
+        if let Data::Light { kind, color, power, spot_size, .. } = o.data {
+            let unit = if kind == crate::scene::LightKind::Sun { "W/m²" } else { "W" };
+            let cone = if kind == crate::scene::LightKind::Spot { format!(", cone {spot_size}°") } else { String::new() };
+            parts.push(format!("{} light {power} {unit}, color {}{cone}", format!("{kind:?}").to_lowercase(), p(V3::from_array(color))));
+        }
+        // "name N on a..b" for keyframes, the frames of the first and last key
+        let span = |keys: &[crate::anim::Key]| format!("{} on {}..{}", keys.len(), keys[0].frame, keys[keys.len() - 1].frame);
+        if let Data::Armature { bones } = &o.data {
+            let list: Vec<String> = bones.iter().map(|b| b.parent.as_ref().map_or(b.name.clone(), |p| format!("{} (in {p})", b.name))).collect();
+            parts.push(format!("{} bones: {}", bones.len(), list.join(", ")));
+            let keyed: Vec<String> = bones
+                .iter()
+                .filter_map(|b| {
+                    let mut keys: Vec<crate::anim::Key> = b.anim.iter().flat_map(|t| t.keys.iter().cloned()).collect();
+                    keys.sort_by(|x, y| x.frame.total_cmp(&y.frame));
+                    (!keys.is_empty()).then(|| format!("{} {}", b.name, span(&keys)))
+                })
+                .collect();
+            if !keyed.is_empty() {
+                parts.push(format!("bone keys: {}", keyed.join(", ")));
+            }
+        }
+        if !o.shape_keys.is_empty() {
+            let keys: Vec<String> = o
+                .shape_keys
+                .iter()
+                .map(|k| format!("{} {}{}", k.name, round(k.value), if k.keys.is_empty() { String::new() } else { format!(" (keys {})", span(&k.keys)) }))
+                .collect();
+            parts.push(format!("shape keys: {}", keys.join(", ")));
+        }
+        if !o.anim.is_empty() {
+            let keys: Vec<String> = o
+                .anim
+                .iter()
+                .filter(|t| !t.keys.is_empty())
+                .map(|t| format!("{} {} on {}..{}", t.channel.name(), t.keys.len(), t.keys[0].frame, t.keys[t.keys.len() - 1].frame))
+                .collect();
+            parts.push(format!("keys: {}", keys.join(", ")));
+        }
         if !o.materials.is_empty() {
             parts.push(format!("materials [{}]", o.materials.join(", ")));
         }
@@ -109,7 +153,7 @@ fn object_line(s: &Scene, i: usize, fields: &BTreeSet<String>, boxes: &[Option<(
             parts.push(format!("modifiers [{}]", mods.join(", ")));
         }
         if let Some(par) = &o.parent {
-            parts.push(format!("parent {par}"));
+            parts.push(format!("parent {par}{}", o.parent_bone.as_ref().map_or(String::new(), |b| format!(" bone {b}"))));
         }
         if let Some(c) = &o.collection {
             parts.push(format!("collection {c}"));

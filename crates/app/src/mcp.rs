@@ -13,7 +13,8 @@ const INSTRUCTIONS: &str = "polyforge is a headless 3D modeler with Blender's mo
 Loop: scene_info (what's there, sizes) → run (a batch of ops) → look (see it; use it often, with a small max_size for quick checks) → inspect (exact indices and positions when you need them).
 Ops work on the active object (the last one added or edited) and its edit selection. Every mesh op leaves its result selected, so chains like extrude → scale → extrude act on the new cap, as in Blender.
 Pick geometry with selectors instead of guessing indices: faces {\"normal\": [0,0,1]}, edges {\"sharp\": 30}, verts {\"where\": \"z > 0.5\"}, {\"nearest\": [x,y,z]}; look(labels=\"faces\") prints indices on the image.
-Each run call is one undo step. Craft guides cost nothing until loaded: get_guide(topic) with modeling, selection, materials, scene, cleanup, export, pipeline.";
+Animate with keyframe ops (location, rotation, scale per frame; bones of an armature that skins a mesh; shape key values); look with frames: [1, 12, 24] shows motion as a strip.
+Each run call is one undo step. Craft guides cost nothing until loaded: get_guide(topic) with modeling, selection, materials, scene, animation, cleanup, export, pipeline.";
 
 pub struct Server {
     pub scene: Scene,
@@ -140,10 +141,13 @@ pub fn run_batch(scene: &mut Scene, history: &mut History, ops: &[Value]) -> (St
     let mut failed = false;
     for (k, op) in ops.iter().enumerate() {
         let name = op.get("op").and_then(Value::as_str).unwrap_or("?");
+        let snap = scene.clone();
         match ops::run_op(scene, op) {
             Ok(Value::String(t)) => lines.push(format!("#{k} {name}:\n{t}")),
             Ok(v) => lines.push(format!("#{k} {name}: {v}")),
             Err(e) => {
+                // an op that fails partway changes nothing
+                *scene = snap;
                 lines.push(format!("#{k} {name} FAILED: {e}"));
                 let rest = ops.len() - k - 1;
                 lines.push(match (k, rest) {
@@ -217,7 +221,7 @@ Distances are metres in the object's own space; angles are degrees. Returns one 
         }),
         json!({
             "name": "look",
-            "description": "See the scene as one image (a software render, instant). Views are tiled; axis views are orthographic, three_quarter perspective. labels=\"faces\" prints face indices on the edited object so you can pick them; shading=\"normals\" shows flipped faces in red. Images stay in the conversation, so keep max_size small for routine checks.",
+            "description": "See the scene as one image (a software render, instant). Views are tiled; axis views are orthographic, three_quarter perspective. labels=\"faces\" prints face indices on the edited object so you can pick them; shading=\"normals\" shows flipped faces in red, shading=\"rendered\" the scene's lights and shadows; frames=[1, 12, 24] shows animation frames side by side. Images stay in the conversation, so keep max_size small for routine checks.",
             "inputSchema": schema(look::LOOK_SPEC),
         }),
         json!({
@@ -305,7 +309,8 @@ mod tests {
         let list = s.handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
         let call = |s: &mut Server, args: Value| s.handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run", "arguments": args}})).unwrap();
-        let r = call(&mut s, json!({"ops": [{"op": "add_cube"}, {"op": "add_cube", "size": -1}, {"op": "add_plane"}]}));
+        // the second op fails after adding its cube: the failed op leaves nothing behind
+        let r = call(&mut s, json!({"ops": [{"op": "add_cube"}, {"op": "add_cube", "material": "Nope"}, {"op": "add_plane"}]}));
         let text = r["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("#1 add_cube FAILED") && text.contains("#0-#0 were applied"), "{text}");
         assert_eq!(r["result"]["isError"], true);

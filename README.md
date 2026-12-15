@@ -31,7 +31,7 @@ open a saved scene at start.
 | `look` | A PNG preview: shaded, wireframe, x-ray or normals, from named views or the camera, with optional index labels |
 | `inspect` | Numbers for one object: bounds, counts, materials, modifiers, element positions |
 | `ops_help` | Every op and modifier, or one op's parameters |
-| `get_guide` | How-to guides for agents (modeling, selection, materials, scene, cleanup, export, pipeline) |
+| `get_guide` | How-to guides for agents (modeling, selection, materials, scene, animation, cleanup, export, pipeline) |
 | `undo` | Steps back (or forward with `redo: true`) |
 
 The guides are also served as `guide://<topic>` resources, and Claude Code users get the
@@ -48,7 +48,9 @@ polyforge guide modeling                      # print a guide
 
 `run` stops at the first failing op and exits 1. Ops before it stay applied.
 
-`examples/` has complete op files: a mug, a vase and a katana. `examples/katana_vs_blender.py`
+`examples/` has complete op files: a mug, a vase, a katana, an animated windmill (spinning
+rotor, camera move, sun), and a tentacle rig (four bones waving it, plus a keyed shape key). The
+animated ones write a frame strip, an animated PNG and an animated GLB. `examples/katana_vs_blender.py`
 builds the same katana with Blender's own operators and measures the two against each other
 (`blender -b --factory-startup --python examples/katana_vs_blender.py -- <folder with katana_polyforge.glb>`):
 every part but the guard lands within a micrometre of Blender's, and the guard, cut by each
@@ -57,7 +59,7 @@ tool's own boolean and bevel, within 0.04 mm.
 ## What's in it
 
 - **Create**: plane, grid, cube, circle, UV/ico sphere, cylinder, cone, torus, raw mesh data,
-  profile sweeps (pipes, cables), empties, cameras
+  profile sweeps (pipes, cables), empties, cameras, lights (point, sun, spot)
 - **Object**: transform (with look-at), apply transform, origin, parenting, join, separate,
   shading, duplicate, delete
 - **Edit mode**: selection by world-space rules (normal direction, box, sphere, nearest,
@@ -71,8 +73,25 @@ tool's own boolean and bevel, within 0.04 mm.
   weld, smooth, wireframe, edge split
 - **Materials**: PBR base color, metallic, roughness, emission, alpha; UV unwrap (smart,
   seams, cube, planar, cylinder, sphere)
+- **Animation**: location/rotation/scale keyframes on any object (cameras and lights too) with
+  Bezier, linear or constant interpolation, look-at keys for cameras, a timeline (frame, range,
+  fps), frame strips in `look`, animated PNG renders, and animated GLB export that keeps the
+  hierarchy, with cameras and lights. Bezier curves follow Blender's default auto-clamped,
+  continuous-acceleration curves: sampled values match Blender 5.3 to within 2.4e-6, its float
+  precision. The windmill's GLB, imported into Blender, follows Blender's own evaluation of the
+  same keys to within 2 µm.
+- **Rigging**: armatures with bones (edit, pose, keyframe), skinning with automatic bone-heat or
+  rigid weights, bone parenting, and shape keys with animated values. The GLB carries them as
+  skins and morph targets. Rest and pose frames match Blender 5.3 to within 2e-6, and automatic
+  weights match Blender's bone heat to a mean of 0.019 or better on the test meshes. A rigged,
+  shape-keyed GLB imported into Blender deforms like polyforge's own evaluation to within
+  float precision (about 1e-6 m) on every frame checked.
 - **Files**: scene save/load (JSON), import and export OBJ+MTL, STL, PLY, glTF binary (GLB),
   PNG renders
+- **Previews**: `look` and `render` draw solid, wireframe, x-ray, normals or rendered shading.
+  Rendered lights the scene with its point, sun and spot lights, shadows included, plus the
+  world colour. Its diffuse light matches Blender 5.3 Cycles to within 1% (3% on the sharpest
+  spot-cone edge).
 
 Units are metres, Z is up and -Y is the front, as in Blender.
 
@@ -93,9 +112,11 @@ The agent guides live in `guides/*.md` and are compiled into the binary.
 
 ## Limits
 
-No animation, rigging, sculpting, physics, node systems, text or curve objects, lights or
-photoreal rendering. Previews are a flat-shaded software render: good for checking shape,
-not for final images. Export to Blender or a game engine for those.
+No weight painting, sculpting, physics, constraints or IK, node systems, text or curve
+objects, or photoreal rendering. Previews are a software render, in studio shading or lit by
+the scene's lights with hard shadows (diffuse only: no reflections, soft shadows or ambient
+occlusion). They are good for checking shape, motion and lighting, not for final images.
+Export to Blender or a game engine for those.
 
 ## License
 

@@ -7,9 +7,10 @@ use polyforge_mesh::{M3, M4, Material, Mesh, Sel, V2, V3, ek, prim};
 use polyforge_shape as shape;
 use serde_json::{Map, Value, json};
 
+use crate::anim::{Animated, CHANNELS, Channel, Interp, Key, insert_key, remove_keys};
 use crate::args::{Args, Res, parse_spec, round, vec3_json};
 use crate::edit_ops;
-use crate::scene::{Data, Modifier, Object, Scene};
+use crate::scene::{Data, LightKind, Modifier, Object, Scene};
 use crate::selector::{Ctx, Want};
 
 pub struct OpDef {
@@ -33,7 +34,8 @@ macro_rules! place {
         rotation: vec3 = [0, 0, 0] -- Euler XYZ in degrees
         scale: vec3 = [1, 1, 1] -- object scale (prefer real sizes in the mesh and scale 1)
         collection: str -- group name, for organising
-        parent: str -- parent object (location, rotation and scale stay world values)\n"
+        parent: str -- parent object (location, rotation and scale stay world values)
+        parent_bone: str -- with an armature parent: the bone to follow (Blender's bone parenting)\n"
     };
 }
 macro_rules! add {
@@ -51,12 +53,14 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("mesh", "edit-mode modeling: extrude, inset, bevel, loop cut, bridge, spin…"),
     ("cleanup", "delete, dissolve, merge, triangulate, normals, smoothing"),
     ("modifier", "non-destructive modifier stack"),
+    ("animation", "keyframes on objects, bones and shape keys; set_scene sets the frame, range and fps; look/render frames to check"),
+    ("rig", "armatures and bones, posing, skinning meshes to bones, shape keys"),
     ("file", "save, load, import, export, render to file"),
     ("info", "the scene_info and inspect tools as ops, to check a pipeline file before export"),
 ];
 
 pub fn ops() -> Vec<&'static OpDef> {
-    OBJECT_OPS.iter().chain(edit_ops::EDIT_OPS).collect()
+    OBJECT_OPS.iter().chain(edit_ops::EDIT_OPS).chain(crate::rig_ops::RIG_OPS).collect()
 }
 
 pub fn find(name: &str) -> Option<&'static OpDef> {
@@ -79,7 +83,7 @@ pub fn run_op(s: &mut Scene, op: &Value) -> Res {
     let a = Args::new(name, map, def.params)?;
     catch_unwind(AssertUnwindSafe(|| (def.run)(s, &a))).unwrap_or_else(|p| {
         let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-        Err(format!("{name} hit an internal error ({msg}); please report it. The scene may be partly changed: undo restores it"))
+        Err(format!("{name} hit an internal error ({msg}); please report it"))
     })
 }
 
@@ -95,6 +99,9 @@ pub fn help(name: Option<&str>) -> Res<String> {
         out += "Selectors for verts/edges/faces parameters: see get_guide(\"selection\").";
         return Ok(out);
     };
+    if name == "look" {
+        return Ok(format!("look (the look tool; also the render op's options): renders the scene to an image.\n{}", params_text(crate::look::LOOK_SPEC)));
+    }
     let op = find(name).map(|d| format!("{} ({}): {}\n{}", d.name, d.cat, d.doc, params_text(d.params)));
     let md = crate::modifiers::def(name).ok().map(|md| format!("modifier {} (modifier_add type={}): {}\n{}", md.kind, md.kind, md.doc, params_text(md.params)));
     match (op, md) {
@@ -157,6 +164,7 @@ pub fn ctx_resolve(s: &Scene, i: usize, v: &Value, want: Want) -> Res<Sel> {
 /// The returned selection becomes the object's edit selection.
 pub fn mutate(s: &mut Scene, i: usize, f: impl FnOnce(&mut Mesh) -> Res<Sel>) -> Res {
     let name = s.objects[i].name.clone();
+    let shaped = !s.objects[i].shape_keys.is_empty();
     let Data::Mesh(m) = &mut s.objects[i].data else { return Err(format!("'{name}' is not a mesh")) };
     let backup = m.clone();
     // Edits build faces without UVs; borrowing them from neighbours keeps the map exportable.
@@ -165,6 +173,13 @@ pub fn mutate(s: &mut Scene, i: usize, f: impl FnOnce(&mut Mesh) -> Res<Sel>) ->
         Err(format!("internal error ({msg}); nothing changed, please report it"))
     });
     let out = out.and_then(|sel| m.validate().map(|_| sel).map_err(|e| format!("internal error: the result was invalid ({e}); nothing changed, please report it")));
+    let out = out.and_then(|sel| match m.verts.len() {
+        n if shaped && n != backup.verts.len() => Err(format!(
+            "'{name}' has shape keys, which hold an offset for every vertex, and this op {} vertices; nothing changed. Model first, then add shape keys (or delete them: shape_key delete=true)",
+            if n > backup.verts.len() { "adds" } else { "removes" }
+        )),
+        _ => Ok(sel),
+    });
     match out {
         Ok(sel) => {
             let sel = sel.clamp(m);
@@ -210,17 +225,24 @@ fn finish_add(s: &mut Scene, a: &Args, default_name: &str, data: Data) -> Res {
         ..Default::default()
     };
     let parent = match a.opt_str("parent")? {
-        Some(p) => Some(s.objects[s.find(Some(&p))?].name.clone()),
+        Some(p) => Some(s.find(Some(&p))?),
         None => None,
     };
+    let bone = a.opt_str("parent_bone")?.filter(|b| !b.is_empty());
+    match (parent, &bone) {
+        (Some(p), Some(b)) => _ = crate::rig_ops::bone_of(s, p, b)?,
+        (None, Some(_)) => return Err("parent_bone needs parent: the armature the bone belongs to".into()),
+        _ => {}
+    }
     if let Some(m) = o.mesh() {
         o.sel = Sel::all(m);
     }
     let i = s.add(o);
     if let Some(p) = parent {
         let world = s.objects[i].local_matrix();
-        s.objects[i].parent = Some(p);
-        set_world(s, i, &world);
+        s.objects[i].parent = Some(s.objects[p].name.clone());
+        s.objects[i].parent_bone = bone;
+        set_world(s, i, &world)?;
     }
     if let Some(mat) = a.opt_str("material")? {
         assign(s, i, &mat, None)?;
@@ -369,6 +391,15 @@ fn add_empty(s: &mut Scene, a: &Args) -> Res {
     finish_add(s, a, "Empty", Data::Empty)
 }
 
+fn add_armature(s: &mut Scene, a: &Args) -> Res {
+    let mut bones = vec![];
+    let specs = a.value("bones").unwrap_or_else(|| json!([{"name": "Bone", "head": [0, 0, 0], "tail": [0, 0, 1]}]));
+    crate::rig_ops::apply_bone_specs(&mut bones, &specs)?;
+    let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();
+    let out = finish_add(s, a, "Armature", Data::Armature { bones })?;
+    Ok(json!({ "object": out["object"], "type": "armature", "location": out["location"], "bones": names }))
+}
+
 fn add_camera(s: &mut Scene, a: &Args) -> Res {
     let lens = pos(a, "lens")?;
     let out = finish_add(s, a, "Camera", Data::Camera { lens })?;
@@ -379,7 +410,36 @@ fn add_camera(s: &mut Scene, a: &Args) -> Res {
     if s.camera.as_ref().and_then(|c| s.index(c)).is_none() {
         s.camera = Some(s.objects[i].name.clone());
     }
-    Ok(json!({ "object": out["object"], "location": vec3_json(s.objects[i].location), "rotation": vec3_json(s.objects[i].rotation), "scene_camera": s.camera }))
+    let [loc, rot, _] = world_trs(s, i);
+    Ok(json!({ "object": out["object"], "location": vec3_json(loc), "rotation": vec3_json(rot), "scene_camera": s.camera }))
+}
+
+fn add_light(s: &mut Scene, a: &Args) -> Res {
+    let kind = match a.choice("type")?.as_str() {
+        "sun" => LightKind::Sun,
+        "spot" => LightKind::Spot,
+        _ => LightKind::Point,
+    };
+    let power = a.opt_f64("power")?.unwrap_or(if kind == LightKind::Sun { 1.0 } else { 1000.0 });
+    let spot_size = a.f64("spot_size")?;
+    if power < 0.0 || !(1.0..=180.0).contains(&spot_size) {
+        return Err("add_light: power must be ≥ 0 and spot_size between 1 and 180 degrees".into());
+    }
+    let c = a.color("color")?;
+    let data = Data::Light { kind, color: [c[0], c[1], c[2]], power, spot_size, spot_blend: a.f64("spot_blend")?.clamp(0.0, 1.0) };
+    let name = match kind {
+        LightKind::Point => "Point",
+        LightKind::Sun => "Sun",
+        LightKind::Spot => "Spot",
+    };
+    let mut out = finish_add(s, a, name, data)?;
+    let i = s.find(None)?;
+    if let Some(t) = a.opt_vec3("look_at")? {
+        look_at(s, i, t)?;
+        out["rotation"] = vec3_json(s.objects[i].rotation);
+    }
+    out["power"] = json!(power);
+    Ok(out)
 }
 
 /// Points the object's -Z axis at `t` with +Y up (camera convention), in world space.
@@ -396,7 +456,7 @@ fn look_at(s: &mut Scene, i: usize, t: V3) -> Res<()> {
     let rot = M3::from_cols(right, up, -fwd);
     let scale = s.objects[i].scale;
     let world = M4::from_translation(eye) * M4::from_mat3(rot) * M4::from_scale(scale);
-    set_world(s, i, &world);
+    set_world(s, i, &world)?;
     Ok(())
 }
 
@@ -410,9 +470,16 @@ fn world_trs(s: &Scene, i: usize) -> [V3; 3] {
     [t, crate::scene::matrix_euler(q), sc]
 }
 
-fn set_world(s: &mut Scene, i: usize, world: &M4) {
-    let parent = s.objects[i].parent.clone().and_then(|p| s.index(&p)).map(|p| s.world_matrix(p)).unwrap_or(M4::IDENTITY);
-    s.objects[i].set_matrix(&(parent.inverse() * *world));
+pub fn set_world(s: &mut Scene, i: usize, world: &M4) -> Res<()> {
+    let local = s.parent_matrix(i, None).inverse() * *world;
+    if !local.is_finite() {
+        let o = &s.objects[i];
+        let p = o.parent.clone().unwrap_or_default();
+        let by = o.parent_bone.as_ref().map(|b| format!(" bone '{b}'")).unwrap_or_default();
+        return Err(format!("'{p}'{by} is scaled to zero on this frame, so '{}' can't be placed under it; do it on a frame where it isn't", o.name));
+    }
+    s.objects[i].set_matrix(&local);
+    Ok(())
 }
 
 // ---------- object ----------
@@ -425,11 +492,16 @@ fn op_delete(s: &mut Scene, a: &Args) -> Res {
     for n in &names {
         s.find(Some(n))?;
     }
+    let mut keyed = vec![];
     for n in &names {
         for c in s.children(n) {
             let w = s.world_matrix(c);
             s.objects[c].parent = None;
+            s.objects[c].parent_bone = None;
             s.objects[c].set_matrix(&w);
+            if !s.objects[c].anim.is_empty() {
+                keyed.push(s.objects[c].name.clone());
+            }
         }
         let i = s.find(Some(n))?;
         s.objects.remove(i);
@@ -440,16 +512,55 @@ fn op_delete(s: &mut Scene, a: &Args) -> Res {
     if s.camera.as_ref().is_some_and(|n| names.contains(n)) {
         s.camera = None;
     }
-    Ok(json!({ "deleted": names, "objects_left": s.objects.len() }))
+    let mut v = json!({ "deleted": names, "objects_left": s.objects.len() });
+    let dropped = drop_uses(s, &names);
+    if !dropped.is_empty() {
+        v["modifiers_removed"] = json!(dropped);
+    }
+    if !keyed.is_empty() {
+        v["note"] = json!(rekey_note(&keyed, "the world"));
+    }
+    Ok(v)
+}
+
+/// Removes modifiers that use objects `gone` (a boolean's cutter, an armature), as Blender
+/// leaves them with no object; returns "object: modifier" for each.
+fn drop_uses(s: &mut Scene, gone: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    for o in &mut s.objects {
+        o.modifiers.retain(|m| {
+            let uses = ["with", "armature"].iter().any(|k| m.params.get(*k).and_then(Value::as_str).is_some_and(|n| gone.iter().any(|g| g == n)));
+            if uses {
+                out.push(format!("{}: {}", o.name, m.name));
+            }
+            !uses
+        });
+    }
+    out
+}
+
+/// What to tell when keyed objects lose the parent their keys were made under.
+pub fn rekey_note(names: &[String], now: &str) -> String {
+    format!(
+        "{} kept keyframes made under the parent that is gone; they now play relative to {now}, so the motion changes: re-key them",
+        names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")
+    )
 }
 
 fn op_duplicate(s: &mut Scene, a: &Args) -> Res {
     let i = target(s, a)?;
     let mut o = s.objects[i].clone();
     o.name = a.opt_str("name")?.unwrap_or_else(|| o.name.clone());
-    o.location += a.vec3("offset")?;
+    // the offset is in world axes; location is in the parent's
+    let offset = s.parent_matrix(i, None).inverse().transform_vector3(a.vec3("offset")?);
+    if !offset.is_finite() {
+        return Err(format!("duplicate: the parent of '{}' is scaled to zero on this frame, so the offset can't be placed", o.name));
+    }
+    o.location += offset;
+    // an animated copy moves along the same path, shifted
+    o.anim.iter_mut().filter(|t| t.channel == Channel::Location).flat_map(|t| &mut t.keys).for_each(|k| k.value += offset);
     let j = s.add(o);
-    Ok(json!({ "object": s.objects[j].name, "location": vec3_json(s.objects[j].location) }))
+    Ok(json!({ "object": s.objects[j].name, "location": vec3_json(world_trs(s, j)[0]) }))
 }
 
 fn op_transform(s: &mut Scene, a: &Args) -> Res {
@@ -485,7 +596,7 @@ fn op_transform(s: &mut Scene, a: &Args) -> Res {
     }
     if parented {
         let w = s.objects[i].local_matrix();
-        set_world(s, i, &w);
+        set_world(s, i, &w)?;
     }
     if let Some(t) = a.opt_vec3("look_at")? {
         look_at(s, i, t)?;
@@ -497,14 +608,46 @@ fn op_transform(s: &mut Scene, a: &Args) -> Res {
         v["dimensions"] = vec3_json(hi - lo);
         v["bottom_z"] = json!(round(lo.z));
     }
+    let touched = [(Channel::Location, ["location", "translate", "look_at"]), (Channel::Rotation, ["rotation", "rotate", "look_at"]), (Channel::Scale, ["scale", "resize", "scale"])];
+    let animated: Vec<&str> = touched.iter().filter(|(c, keys)| s.objects[i].track(*c).is_some() && keys.iter().any(|k| a.has(k))).map(|(c, _)| c.name()).collect();
+    if !animated.is_empty() {
+        v["note"] = json!(format!("{} has keyframes: this change is replaced by the animation when the frame changes; keyframe it to keep it", animated.join(" and ")));
+    }
     Ok(v)
+}
+
+/// Refuses an op that rewrites a channel the object animates.
+fn no_shape_keys(s: &Scene, i: usize, op: &str) -> Res<()> {
+    match s.objects[i].shape_keys.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "{op}: '{}' has shape keys, which hold an offset for every vertex (Blender refuses this too). Do it before adding shape keys, or delete them (shape_key delete=true)",
+            s.objects[i].name
+        )),
+    }
+}
+
+fn not_animated(s: &Scene, i: usize, channels: &[Channel], op: &str) -> Res<()> {
+    match channels.iter().find(|&&c| s.objects[i].track(c).is_some()) {
+        Some(c) => Err(format!(
+            "{op}: '{}' has {} keyframes, which would undo it on the next frame. Do it before animating, or keyframe_delete those keys first",
+            s.objects[i].name,
+            c.name()
+        )),
+        None => Ok(()),
+    }
 }
 
 fn op_apply_transform(s: &mut Scene, a: &Args) -> Res {
     let i = target(s, a)?;
     mesh_of(s, i)?;
     let (loc, rot, scl) = (a.bool("location")?, a.bool("rotation")?, a.bool("scale")?);
+    let applied: Vec<Channel> = CHANNELS.into_iter().zip([loc, rot, scl]).filter(|c| c.1).map(|c| c.0).collect();
+    not_animated(s, i, &applied, "apply_transform")?;
     let kids: Vec<(usize, M4)> = s.children(&s.objects[i].name).into_iter().map(|c| (c, s.world_matrix(c))).collect();
+    if let Some(&(c, _)) = kids.iter().find(|(c, _)| !s.objects[*c].anim.is_empty()) {
+        return Err(format!("apply_transform: '{}' has keyframes relative to '{}'; apply before animating its children", s.objects[c].name, s.objects[i].name));
+    }
     let o = &mut s.objects[i];
     let local = o.local_matrix();
     if loc {
@@ -519,11 +662,15 @@ fn op_apply_transform(s: &mut Scene, a: &Args) -> Res {
     // The mesh absorbs exactly what the object no longer carries (shear included), so the
     // world shape is unchanged whatever combination is applied.
     let keep = o.local_matrix();
+    let baked = keep.inverse() * local;
     if let Data::Mesh(m) = &mut o.data {
-        m.transform(&(keep.inverse() * local));
+        m.transform(&baked);
+    }
+    for k in &mut o.shape_keys {
+        k.offsets.iter_mut().for_each(|d| *d = baked.transform_vector3(*d));
     }
     for (c, w) in kids {
-        set_world(s, c, &w);
+        set_world(s, c, &w)?;
     }
     let o = &s.objects[i];
     Ok(json!({ "object": o.name, "location": vec3_json(o.location), "rotation": vec3_json(o.rotation), "scale": vec3_json(o.scale) }))
@@ -531,6 +678,7 @@ fn op_apply_transform(s: &mut Scene, a: &Args) -> Res {
 
 fn op_set_origin(s: &mut Scene, a: &Args) -> Res {
     let i = target(s, a)?;
+    not_animated(s, i, &[Channel::Location], "set_origin")?;
     let w = s.world_matrix(i);
     let m = mesh_of(s, i)?.clone();
     let mut wm = m.clone();
@@ -548,8 +696,15 @@ fn op_set_origin(s: &mut Scene, a: &Args) -> Res {
     if let Data::Mesh(mm) = &mut s.objects[i].data {
         mm.translate(-d_local);
     }
+    // The children stay put: the origin moves by d_local in this object's space, so theirs (and
+    // their location keys, which live in that space) move back by as much.
+    for c in s.children(&s.objects[i].name) {
+        let o = &mut s.objects[c];
+        o.location -= d_local;
+        o.anim.iter_mut().filter(|t| t.channel == Channel::Location).flat_map(|t| &mut t.keys).for_each(|k| k.value -= d_local);
+    }
     let new_world = w * M4::from_translation(d_local);
-    set_world(s, i, &new_world);
+    set_world(s, i, &new_world)?;
     Ok(json!({ "object": s.objects[i].name, "origin": vec3_json(p), "location": vec3_json(s.objects[i].location) }))
 }
 
@@ -564,8 +719,10 @@ fn rename(s: &mut Scene, i: usize, new: &str) -> Res<String> {
             o.parent = Some(new.clone());
         }
         for md in &mut o.modifiers {
-            if md.params.get("with").and_then(Value::as_str) == Some(&old) {
-                md.params.insert("with".into(), json!(new));
+            for key in ["with", "armature"] {
+                if md.params.get(key).and_then(Value::as_str) == Some(&old) {
+                    md.params.insert(key.into(), json!(new));
+                }
             }
         }
     }
@@ -580,17 +737,26 @@ fn rename(s: &mut Scene, i: usize, new: &str) -> Res<String> {
 
 fn op_set_object(s: &mut Scene, a: &Args) -> Res {
     let i = target(s, a)?;
-    if let Some(n) = a.opt_str("name")? {
-        rename(s, i, &n)?;
-    }
     if a.has("visible") {
         s.objects[i].visible = a.bool("visible")?;
     }
     if let Some(c) = a.opt_str("collection")? {
         s.objects[i].collection = (!c.is_empty()).then_some(c);
     }
-    if let Some(p) = a.opt_str("parent")? {
+    let bone = a.opt_str("parent_bone")?;
+    if a.has("parent") || bone.is_some() {
+        let p = match a.opt_str("parent")? {
+            Some(p) => p,
+            None => s.objects[i].parent.clone().ok_or("set_object: parent_bone needs parent: the armature the bone belongs to")?,
+        };
         let keep = a.bool("keep_transform")?;
+        if keep && !s.objects[i].anim.is_empty() {
+            return Err(format!(
+                "set_object: '{}' has keyframes, made relative to its current parent; keeping its place under a new one would make it jump on the next frame. \
+                 Parent before animating, or pass keep_transform: false to play the keys relative to the new parent",
+                s.objects[i].name
+            ));
+        }
         let w = s.world_matrix(i);
         if p.is_empty() {
             s.objects[i].parent = None;
@@ -604,15 +770,23 @@ fn op_set_object(s: &mut Scene, a: &Args) -> Res {
                 }
                 cur = s.objects[c].parent.as_ref().and_then(|n| s.index(n));
             }
+            if let Some(b) = bone.as_deref().filter(|b| !b.is_empty()) {
+                crate::rig_ops::bone_of(s, pi, b)?;
+            }
             s.objects[i].parent = Some(s.objects[pi].name.clone());
         }
+        s.objects[i].parent_bone = bone.filter(|b| !b.is_empty() && !p.is_empty());
         if keep {
-            set_world(s, i, &w);
+            set_world(s, i, &w)?;
         }
+    }
+    // last, so errors above name the objects as they still are
+    if let Some(n) = a.opt_str("name")? {
+        rename(s, i, &n)?;
     }
     let o = &s.objects[i];
     s.active = Some(o.name.clone());
-    Ok(json!({ "object": o.name, "visible": o.visible, "parent": o.parent, "collection": o.collection, "location": vec3_json(world_trs(s, i)[0]) }))
+    Ok(json!({ "object": o.name, "visible": o.visible, "parent": o.parent, "parent_bone": o.parent_bone, "collection": o.collection, "location": vec3_json(world_trs(s, i)[0]) }))
 }
 
 /// Appends material slot `name` to object `i` if missing; returns the slot.
@@ -661,11 +835,20 @@ fn op_join(s: &mut Scene, a: &Args) -> Res {
     let t = s.find(Some(&into))?;
     mesh_of(s, t)?;
     let tw_inv = s.world_matrix(t).inverse();
-    let mut joined = vec![];
+    let (mut joined, mut dropped) = (vec![], vec![]);
+    // Shape keys merge by name, each part's offsets on its own vertices (zero elsewhere).
+    let mut parts: Vec<(usize, Vec<crate::rig::ShapeKey>)> = vec![(0, s.objects[t].shape_keys.clone())];
     for n in names.iter().filter(|n| **n != into) {
         let j = s.find(Some(n))?;
+        if !s.objects[j].anim.is_empty() {
+            dropped.push(n.clone());
+        }
         let mut m = mesh_of(s, j)?.clone();
-        m.transform(&(tw_inv * s.world_matrix(j)));
+        let to_t = tw_inv * s.world_matrix(j);
+        m.transform(&to_t);
+        let mut keys = s.objects[j].shape_keys.clone();
+        keys.iter_mut().for_each(|k| k.offsets.iter_mut().for_each(|d| *d = to_t.transform_vector3(*d)));
+        parts.push((mesh_of(s, t)?.verts.len(), keys));
         let slots = s.objects[j].materials.clone();
         let remap: Vec<usize> = slots.iter().map(|sl| ensure_slot(s, t, sl)).collect::<Res<_>>()?;
         for f in &mut m.faces {
@@ -685,17 +868,40 @@ fn op_join(s: &mut Scene, a: &Args) -> Res {
         let j = s.find(Some(n))?;
         s.objects.remove(j);
     }
+    let unhooked = drop_uses(s, &joined);
     let t = s.find(Some(&into))?;
+    let total = mesh_of(s, t)?.verts.len();
+    let mut merged: Vec<crate::rig::ShapeKey> = vec![];
+    for (start, keys) in &parts {
+        for k in keys {
+            let mk = match merged.iter().position(|m| m.name == k.name) {
+                Some(p) => &mut merged[p],
+                None => {
+                    merged.push(crate::rig::ShapeKey { offsets: vec![V3::ZERO; total], ..k.clone() });
+                    merged.last_mut().unwrap()
+                }
+            };
+            mk.offsets.iter_mut().skip(*start).zip(&k.offsets).for_each(|(d, o)| *d = *o);
+        }
+    }
+    s.objects[t].shape_keys = merged;
     let m = mesh_of(s, t)?;
     s.objects[t].sel = Sel::all(m);
     s.active = Some(into);
     let mut v = mesh_summary(s, t);
     v["joined"] = json!(joined);
+    if !unhooked.is_empty() {
+        v["modifiers_removed"] = json!(unhooked);
+    }
+    if !dropped.is_empty() {
+        v["note"] = json!(format!("the keyframes of {} went with them", dropped.join(", ")));
+    }
     Ok(v)
 }
 
 fn op_separate(s: &mut Scene, a: &Args) -> Res {
     let i = target(s, a)?;
+    no_shape_keys(s, i, "separate")?;
     let mode = a.choice("mode")?;
     let mut parts: Vec<Mesh> = vec![];
     match mode.as_str() {
@@ -761,6 +967,7 @@ fn op_shade(s: &mut Scene, a: &Args) -> Res {
 }
 
 fn op_set_scene(s: &mut Scene, a: &Args) -> Res {
+    let world = if a.has("world") { Some(a.color("world")?) } else { None };
     if let Some(c) = a.opt_str("camera")? {
         let i = s.find(Some(&c))?;
         if !matches!(s.objects[i].data, Data::Camera { .. }) {
@@ -771,7 +978,189 @@ fn op_set_scene(s: &mut Scene, a: &Args) -> Res {
     if let Some(p) = a.opt_vec3("cursor")? {
         s.cursor = p;
     }
-    Ok(json!({ "camera": s.camera, "cursor": vec3_json(s.cursor) }))
+    let t = &mut s.timeline;
+    if let Some(f) = a.opt_f64("fps")? {
+        t.fps = if f > 0.0 { f } else { return Err(format!("set_scene: fps must be greater than 0, got {f}")) };
+    }
+    if let Some(f) = a.opt_f64("frame_start")? {
+        t.frame_start = f;
+    }
+    if let Some(f) = a.opt_f64("frame_end")? {
+        t.frame_end = Some(f);
+    }
+    if t.frame_end.is_some_and(|e| e < t.frame_start) {
+        return Err(format!("set_scene: frame_end ({}) is before frame_start ({})", t.frame_end.unwrap_or_default(), t.frame_start));
+    }
+    if let Some(f) = a.opt_f64("frame")? {
+        s.set_frame(f);
+    }
+    if let Some([r, g, b, _]) = world {
+        s.world = Some([r, g, b]);
+    }
+    let (start, end) = s.frame_range();
+    let world = s.world.unwrap_or([0.05; 3]).map(round);
+    Ok(json!({ "camera": s.camera, "cursor": vec3_json(s.cursor), "frame": s.timeline.frame, "frame_range": [start, end], "fps": s.timeline.fps, "world": world }))
+}
+
+// ---------- animation ----------
+
+fn channel_list(a: &Args, key: &str) -> Res<Vec<Channel>> {
+    a.names(key)?.iter().map(|n| Channel::parse(n)).collect()
+}
+
+fn op_keyframe(s: &mut Scene, a: &Args) -> Res {
+    let i = target(s, a)?;
+    let now = s.timeline.frame;
+    let frame = a.opt_f64("frame")?.unwrap_or(now);
+    let interp = match a.choice("interpolation")?.as_str() {
+        "linear" => Interp::Linear,
+        "constant" => Interp::Constant,
+        _ => Interp::Bezier,
+    };
+    if let Some(name) = a.opt_str("shape_key")? {
+        return key_shape(s, a, i, &name, frame, interp);
+    }
+    if a.has("value") {
+        return Err("keyframe: value goes with shape_key; objects and bones key location, rotation and scale".into());
+    }
+    let bone = a.opt_str("bone")?.map(|b| crate::rig_ops::bone_of(s, i, &b)).transpose()?;
+    if a.has("rotation") && a.has("look_at") {
+        return Err("keyframe: give rotation or look_at, not both".into());
+    }
+    if bone.is_some() && a.has("look_at") {
+        return Err("keyframe: look_at aims objects; pose a bone with rotation".into());
+    }
+    let mut given = vec![];
+    for c in CHANNELS {
+        if let Some(v) = a.opt_vec3(c.name())? {
+            given.push((c, v));
+        }
+    }
+    let aim = a.opt_vec3("look_at")?;
+    let mut keyed: Vec<Channel> = given.iter().map(|g| g.0).chain(aim.map(|_| Channel::Rotation)).collect();
+    for c in if a.has("channels") { channel_list(a, "channels")? } else { vec![] } {
+        if !keyed.contains(&c) {
+            keyed.push(c);
+        }
+    }
+    if keyed.is_empty() {
+        keyed = CHANNELS.to_vec();
+    }
+    // Keying another frame is going there first (as in Blender's timeline): the object, its
+    // parents and its bones take their pose on it, so unlisted channels and look_at start there.
+    let lineage = s.lineage(i);
+    let poses: Vec<_> = lineage.iter().map(|&k| s.objects[k].pose_state()).collect();
+    let unpose = |s: &mut Scene| lineage.iter().zip(&poses).for_each(|(&k, p)| s.objects[k].restore_pose(p));
+    if frame != now {
+        lineage.iter().for_each(|&k| s.objects[k].go_to(frame));
+    }
+    let values: Vec<(Channel, V3)> = match bone {
+        Some(b) => {
+            let Data::Armature { bones } = &mut s.objects[i].data else { unreachable!("bone_of checked it") };
+            given.iter().for_each(|&(c, v)| bones[b].set_channel(c, v));
+            keyed.iter().map(|&c| (c, bones[b].channel(c))).collect()
+        }
+        None => {
+            given.iter().for_each(|&(c, v)| s.objects[i].set_channel(c, v));
+            if let Some(t) = aim {
+                if let Err(e) = look_at(s, i, t) {
+                    unpose(s);
+                    return Err(e);
+                }
+                // A matrix gives angles in -180..180; take the turn nearest the key before, so the
+                // object doesn't swing the long way round between keys.
+                let o = &mut s.objects[i];
+                let near = o.track(Channel::Rotation).and_then(|t| t.keys.iter().rev().find(|k| k.frame < frame).or(t.keys.first())).map(|k| k.value);
+                if let Some(p) = near {
+                    o.rotation += ((p - o.rotation) / 360.0).round() * 360.0;
+                }
+            }
+            keyed.iter().map(|&c| (c, s.objects[i].channel(c))).collect()
+        }
+    };
+    unpose(s);
+    let o = &mut s.objects[i];
+    let name = o.name.clone();
+    let t: &mut dyn Animated = match (bone, &mut o.data) {
+        (Some(b), Data::Armature { bones }) => &mut bones[b],
+        _ => o,
+    };
+    let mut out = Map::new();
+    for &(c, value) in &values {
+        t.insert_key(c, Key { frame, value, interp });
+        out.insert(c.name().into(), vec3_json(value));
+    }
+    t.show_frame(now);
+    let keys: Map<String, Value> = t.tracks().iter().map(|t| (t.channel.name().to_string(), json!(t.keys.len()))).collect();
+    s.active = Some(name.clone());
+    let mut v = json!({ "object": name, "frame": frame, "keyed": out, "keys": keys, "range": s.frame_range() });
+    if let Some(b) = bone {
+        v["bone"] = json!(crate::rig_ops::bones_of(s, i)?[b].name);
+    }
+    Ok(v)
+}
+
+/// Keys a shape key's value (the given one, or its value on that frame).
+fn key_shape(s: &mut Scene, a: &Args, i: usize, name: &str, frame: f64, interp: Interp) -> Res {
+    if CHANNELS.iter().any(|c| a.has(c.name())) || a.has("look_at") || a.has("bone") {
+        return Err("keyframe: shape_key keys a value; location, rotation and scale key the object (or a bone)".into());
+    }
+    let now = s.timeline.frame;
+    let o = &mut s.objects[i];
+    let names: Vec<String> = o.shape_keys.iter().map(|k| k.name.clone()).collect();
+    let sk = o.shape_keys.iter_mut().find(|k| k.name == name).ok_or_else(|| format!("keyframe: '{}' has no shape key '{name}'. Shape keys: {}", o.name, names.join(", ")))?;
+    let value = match a.opt_f64("value")? {
+        Some(v) => crate::rig::key_value(v)?,
+        None => sk.value_at(Some(frame)),
+    };
+    insert_key(&mut sk.keys, Key { frame, value: V3::new(value, 0.0, 0.0), interp });
+    sk.value = sk.value_at(Some(now));
+    let n = sk.keys.len();
+    let obj = o.name.clone();
+    s.active = Some(obj.clone());
+    Ok(json!({ "object": obj, "shape_key": name, "frame": frame, "value": round(value), "keys": n, "range": s.frame_range() }))
+}
+
+fn op_keyframe_delete(s: &mut Scene, a: &Args) -> Res {
+    let i = target(s, a)?;
+    let frame = a.opt_f64("frame")?;
+    let now = s.timeline.frame;
+    let missing = |name: &str, at: Vec<f64>| -> String {
+        let mut at = at;
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        match at.is_empty() {
+            true => format!("keyframe_delete: {name} has no keyframes"),
+            false => format!("keyframe_delete: no such keys on {name}; it has keys on frames {at:?}"),
+        }
+    };
+    if let Some(name) = a.opt_str("shape_key")? {
+        let o = &mut s.objects[i];
+        let label = format!("shape key '{name}' of '{}'", o.name);
+        let sk = o.shape_keys.iter_mut().find(|k| k.name == name).ok_or_else(|| format!("keyframe_delete: '{}' has no shape key '{name}'", o.name))?;
+        let gone = remove_keys(&mut sk.keys, frame);
+        if gone == 0 && frame.is_some() {
+            return Err(missing(&label, sk.keys.iter().map(|k| k.frame).collect()));
+        }
+        sk.value = sk.value_at(Some(now));
+        return Ok(json!({ "object": o.name, "shape_key": name, "deleted": gone, "keys_left": sk.keys.len() }));
+    }
+    let bone = a.opt_str("bone")?.map(|b| crate::rig_ops::bone_of(s, i, &b)).transpose()?;
+    let channels = if a.has("channels") { channel_list(a, "channels")? } else { CHANNELS.to_vec() };
+    let o = &mut s.objects[i];
+    let name = o.name.clone();
+    let (label, t): (String, &mut dyn Animated) = match (bone, &mut o.data) {
+        (Some(b), Data::Armature { bones }) => (format!("bone '{}' of '{name}'", bones[b].name), &mut bones[b]),
+        _ => (format!("'{name}'"), o),
+    };
+    let gone: usize = t.tracks_mut().iter_mut().filter(|tr| channels.contains(&tr.channel)).map(|tr| tr.remove(frame)).sum();
+    if gone == 0 && frame.is_some() {
+        return Err(missing(&label, t.tracks().iter().flat_map(|tr| tr.keys.iter().map(|k| k.frame)).collect()));
+    }
+    t.tracks_mut().retain(|tr| !tr.keys.is_empty());
+    t.show_frame(now);
+    let left: usize = t.tracks().iter().map(|tr| tr.keys.len()).sum();
+    Ok(json!({ "object": name, "deleted": gone, "keys_left": left }))
 }
 
 // ---------- material ----------
@@ -847,7 +1236,9 @@ fn op_modifier_add(s: &mut Scene, a: &Args) -> Res {
         let c = cutter.clone().ok_or("boolean modifier needs with: the cutter's name")?;
         s.find(Some(&c))?;
     }
-    s.objects[i].modifiers.push(Modifier { name: name.clone(), kind, params, enabled: true });
+    // a skinned mesh's Armature modifier stays last, so previews bend what the GLB bends
+    let at = s.objects[i].modifiers.iter().position(|m| m.kind == "armature" && kind != "armature").unwrap_or(s.objects[i].modifiers.len());
+    s.objects[i].modifiers.insert(at, Modifier { name: name.clone(), kind, params, enabled: true });
     let mut hidden = None;
     if let Some(c) = cutter {
         let j = s.find(Some(&c))?;
@@ -860,7 +1251,7 @@ fn op_modifier_add(s: &mut Scene, a: &Args) -> Res {
             Ok(json!({ "object": s.objects[i].name, "modifier": name, "evaluated": { "verts": m.verts.len(), "faces": m.faces.len() }, "hidden_cutter": hidden }))
         }
         Err(e) => {
-            s.objects[i].modifiers.pop();
+            s.objects[i].modifiers.remove(at);
             Err(e)
         }
     }
@@ -912,6 +1303,7 @@ fn op_modifier_remove(s: &mut Scene, a: &Args) -> Res {
 
 fn op_modifier_apply(s: &mut Scene, a: &Args) -> Res {
     let i = target(s, a)?;
+    no_shape_keys(s, i, "modifier_apply")?;
     let upto = match a.opt_str("modifier")? {
         Some(n) if n != "all" => find_modifier(s, i, &n)? + 1,
         _ => s.objects[i].modifiers.len(),
@@ -960,44 +1352,58 @@ fn ext(path: &str) -> String {
 
 fn op_export(s: &mut Scene, a: &Args) -> Res {
     let path = a.str("path")?;
-    let names = match a.value("objects") {
-        Some(_) => a.names("objects")?,
-        None => s.objects.iter().filter(|o| o.visible && o.mesh().is_some()).map(|o| o.name.clone()).collect(),
-    };
     let unit = a.f64("scale")?;
     if unit <= 0.0 {
         return Err("export: scale must be greater than 0".into());
-    }
-    // A named empty (a group) stands for the visible meshes under it.
-    let mut picked: Vec<usize> = vec![];
-    let mut stack: Vec<usize> = names.iter().rev().map(|n| s.find(Some(n))).collect::<Res<_>>()?;
-    while let Some(i) = stack.pop() {
-        if s.objects[i].mesh().is_some() {
-            if !picked.contains(&i) {
-                picked.push(i);
-            }
-        } else {
-            stack.extend(s.children(&s.objects[i].name).into_iter().filter(|&c| s.objects[c].visible).rev());
-        }
-    }
-    let names: Vec<String> = picked.iter().map(|&i| s.objects[i].name.clone()).collect();
-    let mut doc = polyforge_io::Doc { objects: vec![], materials: s.materials.clone() };
-    for (&i, n) in picked.iter().zip(&names) {
-        let mesh = s.evaluated(i)?;
-        let materials = s.objects[i].materials.iter().filter_map(|m| s.material_index(m)).collect();
-        let matrix = M4::from_scale(V3::splat(unit)) * s.world_matrix(i);
-        doc.objects.push(polyforge_io::Object { name: n.clone(), mesh, matrix, materials });
-    }
-    if doc.objects.is_empty() {
-        return Err("nothing to export: no visible mesh objects (pass objects: [names])".into());
     }
     let fmt = match a.opt_str("format")? {
         Some(f) => f.to_lowercase(),
         None => ext(&path),
     };
+    let gltf = matches!(fmt.as_str(), "glb" | "gltf");
+    // A named group (an empty or armature) brings every visible object under it; named cameras
+    // and lights go into glTF files. By default every visible mesh goes, and for glTF every
+    // visible empty and armature too.
+    let named = a.value("objects").is_some();
+    let mut stack: Vec<(usize, bool)> = match named {
+        true => a.names("objects")?.iter().rev().map(|n| s.find(Some(n)).map(|i| (i, false))).collect::<Res<_>>()?,
+        false => (0..s.objects.len()).rev().filter(|&i| s.objects[i].visible).map(|i| (i, false)).collect(),
+    };
+    let mut picked: Vec<usize> = vec![];
+    while let Some((i, in_group)) = stack.pop() {
+        if picked.contains(&i) {
+            continue;
+        }
+        let group = matches!(s.objects[i].data, Data::Empty | Data::Armature { .. });
+        if s.objects[i].mesh().is_some() || (gltf && (group || named)) {
+            picked.push(i);
+        }
+        if named && (group || in_group) {
+            stack.extend(s.children(&s.objects[i].name).into_iter().filter(|&c| s.objects[c].visible).rev().map(|c| (c, true)));
+        }
+    }
     let write = |p: &str, bytes: &[u8]| std::fs::write(p, bytes).map_err(|e| format!("can't write {p}: {e}"));
+    if gltf {
+        let (doc, mut v) = crate::export::gltf(s, &picked, unit)?;
+        if doc.objects.is_empty() {
+            return Err("nothing to export: no visible objects (pass objects: [names])".into());
+        }
+        write(&path, &polyforge_io::write_glb(&doc))?;
+        (v["exported"], v["format"]) = (json!(path), json!(fmt));
+        return Ok(v);
+    }
+    let picked: Vec<usize> = picked.into_iter().filter(|&i| s.objects[i].mesh().is_some()).collect();
+    let mut doc = polyforge_io::Doc { materials: s.materials.clone(), ..Default::default() };
+    for &i in &picked {
+        let o = &s.objects[i];
+        let materials = o.materials.iter().filter_map(|m| s.material_index(m)).collect();
+        let matrix = M4::from_scale(V3::splat(unit)) * s.world_matrix(i);
+        doc.objects.push(polyforge_io::Object { name: o.name.clone(), mesh: s.evaluated(i)?, matrix, materials, ..Default::default() });
+    }
+    if doc.objects.is_empty() {
+        return Err("nothing to export: no visible mesh objects (pass objects: [names])".into());
+    }
     match fmt.as_str() {
-        "glb" | "gltf" => write(&path, &polyforge_io::write_glb(&doc))?,
         "stl" => write(&path, &polyforge_io::write_stl(&doc))?,
         "ply" => write(&path, &polyforge_io::write_ply(&doc))?,
         "obj" => {
@@ -1009,8 +1415,13 @@ fn op_export(s: &mut Scene, a: &Args) -> Res {
         }
         f => return Err(format!("can't export '{f}': use a path ending in .glb, .obj, .stl or .ply (or pass format)")),
     }
+    let names: Vec<&str> = doc.objects.iter().map(|o| o.name.as_str()).collect();
     let tris: usize = doc.objects.iter().map(|o| o.mesh.stats().triangles).sum();
-    Ok(json!({ "exported": path, "format": fmt, "objects": names, "triangles": tris }))
+    let mut v = json!({ "exported": path, "format": fmt, "objects": names, "triangles": tris });
+    if picked.iter().any(|&i| s.moves(i) || s.deforms(i)) {
+        v["animation"] = json!(format!("{fmt} has no animation: frame {} was exported; use .glb to keep the motion", s.timeline.frame));
+    }
+    Ok(v)
 }
 
 fn op_import(s: &mut Scene, a: &Args) -> Res {
@@ -1074,7 +1485,14 @@ fn op_import(s: &mut Scene, a: &Args) -> Res {
 
 fn op_render(s: &mut Scene, a: &Args) -> Res {
     let path = a.str("path")?;
-    let (png, caption) = crate::look::look(s, a.raw())?;
+    let mut look: Map<String, Value> = a.raw().iter().filter(|(k, _)| !["animation", "step", "path"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    look.remove("op");
+    // a render is the finished picture: lit by the scene's lights when it has some, and bones
+    // only when asked, as Blender never renders them
+    let lit = s.objects.iter().any(|o| o.visible && matches!(o.data, Data::Light { .. }));
+    look.entry("shading").or_insert(json!(if lit { "rendered" } else { "solid" }));
+    look.entry("bones").or_insert(json!(false));
+    let (png, caption) = if a.bool("animation")? { crate::look::animation(s, &look, a.count("step", 10_000)?.max(1))? } else { crate::look::look(s, &look)? };
     std::fs::write(&path, png).map_err(|e| format!("can't write {path}: {e}"))?;
     Ok(json!({ "rendered": path, "info": caption }))
 }
@@ -1163,11 +1581,69 @@ pub const OBJECT_OPS: &[OpDef] = &[
     },
     OpDef { name: "add_empty", cat: "create", doc: "Adds an empty: a transform to parent and group objects under.", params: place!(), run: add_empty },
     OpDef {
+        name: "add_armature",
+        cat: "create",
+        doc: "Adds an armature: a skeleton of bones that pose and bend meshes (skin), like Blender's. Bones are given in the armature's own \
+              space, which is the world when it sits at the origin unrotated (the default). Each bone's Y axis runs from head to tail; \
+              a child bone follows its parent. Default: one bone from the origin 1 m up.",
+        params: concat!(
+            place!(),
+            "bones: json -- [{\"name\": \"spine\", \"head\": [0, 0, 1], \"tail\": [0, 0, 1.5]}, {\"name\": \"neck\", \"head\": [0, 0, 1.5], \"tail\": [0, 0, 1.65], \"parent\": \"spine\"}]; roll (degrees) turns a bone about its axis"
+        ),
+        run: add_armature,
+    },
+    OpDef {
         name: "add_camera",
         cat: "create",
         doc: "Adds a camera (looks down its -Z). The first camera becomes the scene camera used by look(views=[\"camera\"]).",
-        params: concat!(place!(), "lens: num = 50 -- focal length in mm (36 mm sensor)\nlook_at: vec3 -- point the camera at this world position"),
+        params: concat!(place!(), "lens: num = 50 -- focal length in mm; the view's height spans 24 mm, so Blender reads the same lens from the GLB\nlook_at: vec3 -- point the camera at this world position"),
         run: add_camera,
+    },
+    OpDef {
+        name: "add_light",
+        cat: "create",
+        doc: "Adds a light (Blender's point, sun or spot), in Blender's units. It lights render (and look with shading rendered), shadows included, and goes into glTF exports when named in export objects.",
+        params: concat!(
+            place!(),
+            "type: enum(point|sun|spot) = point -- point shines all round; sun is parallel light from its rotation (position doesn't matter); spot is a cone
+            color: color = [1, 1, 1] -- light colour
+            power: num -- watts for point and spot (default 1000, as Blender), W/m² for sun (default 1; 3 to 5 is bright daylight)
+            spot_size: num = 45 -- spot cone angle in degrees
+            spot_blend: num = 0.15 -- softness of the spot's edge, 0..1
+            look_at: vec3 -- aim the light (its -Z axis) at this world position"
+        ),
+        run: add_light,
+    },
+    OpDef {
+        name: "keyframe",
+        cat: "animation",
+        doc: "Inserts keyframes (Blender's I) at a frame: the given values, or the pose on that frame. Keys an object's channels (relative to its parent, if it has one), \
+              a bone's pose (bone=...: relative to its rest, as the pose op sets it) or a shape key's value (shape_key=..., value=...). The scene stays on its current frame.",
+        params: concat!(
+            obj!(),
+            "frame: num -- frame to key (default: the current frame)
+            bone: str -- key this bone of the armature instead of the object
+            shape_key: str -- key this shape key's value instead (with value)
+            value: num -- the shape key's value to key, 0..1 (default: its value on that frame)
+            location: vec3 -- key this location
+            rotation: vec3 -- key this rotation (Euler XYZ degrees; 0 to 360 keys a full turn)
+            scale: vec3 -- key this scale
+            look_at: vec3 -- key the rotation that points the object's -Z at this world position (cameras, lights)
+            channels: list -- also key these channels as they stand on that frame: location, rotation, scale (with no values and no channels: all three)
+            interpolation: enum(bezier|linear|constant) = bezier -- shape of the motion from this key to the next: bezier eases in and out, linear is steady, constant jumps"
+        ),
+        run: op_keyframe,
+    },
+    OpDef {
+        name: "keyframe_delete",
+        cat: "animation",
+        doc: "Deletes keyframes of an object, a bone or a shape key: those on one frame, or all of them. It keeps the pose it has now.",
+        params: concat!(
+            obj!(),
+            "frame: num -- the frame whose keys go (default: every key)\nchannels: list -- location, rotation, scale (default: all)\n",
+            "bone: str -- a bone's keys instead of the object's\nshape_key: str -- a shape key's keys instead"
+        ),
+        run: op_keyframe_delete,
     },
     OpDef {
         name: "delete",
@@ -1216,7 +1692,8 @@ pub const OBJECT_OPS: &[OpDef] = &[
         params: concat!(
             obj!(),
             "name: str -- new name\nvisible: bool -- shown in look and export\ncollection: str -- group name (\"\" clears)\n",
-            "parent: str -- new parent (\"\" clears)\nkeep_transform: bool = true -- keep the world position when parenting"
+            "parent: str -- new parent (\"\" clears)\nparent_bone: str -- follow this bone of the (armature) parent; \"\" follows the armature itself\n",
+            "keep_transform: bool = true -- keep the world position when parenting"
         ),
         run: op_set_object,
     },
@@ -1244,8 +1721,13 @@ pub const OBJECT_OPS: &[OpDef] = &[
     OpDef {
         name: "set_scene",
         cat: "object",
-        doc: "Scene settings: the camera look uses, and the 3D cursor.",
-        params: "camera: str -- camera object for look(views=[\"camera\"])\ncursor: vec3 -- 3D cursor position (pivot=cursor, set_origin to=cursor, merge at=cursor)",
+        doc: "Scene settings: the camera look uses, the 3D cursor, the world colour, and the timeline (current frame, range, fps).",
+        params: "camera: str -- camera object for look(views=[\"camera\"])\ncursor: vec3 -- 3D cursor position (pivot=cursor, set_origin to=cursor, merge at=cursor)
+            world: color -- world colour: the background and soft all-round light of rendered previews (default 0.05 grey, as Blender)
+            frame: num -- go to this frame: animated objects take their pose there
+            frame_start: num -- first frame of the animation (default 1)
+            frame_end: num -- last frame (default: the last keyframe)
+            fps: num -- frames per second (default 24)",
         run: op_set_scene,
     },
     OpDef {
@@ -1311,15 +1793,19 @@ pub const OBJECT_OPS: &[OpDef] = &[
     OpDef {
         name: "export",
         cat: "file",
-        doc: "Exports visible meshes with modifiers applied. Format from the extension: .glb (engines, web), .obj, .stl (3D printing), .ply.",
-        params: "path: str -- (required)\nobjects: list -- which objects (default: all visible meshes)\nformat: enum(glb|obj|stl|ply) -- override the extension\nscale: num = 1 -- multiply all coordinates (1000 turns metres into the millimetres slicers expect)",
+        doc: "Exports visible meshes with modifiers applied. Format from the extension: .glb (engines, web), .obj, .stl (3D printing), .ply. \
+              .glb also carries the animation (sampled every frame of the range) and any cameras and lights named in objects.",
+        params: "path: str -- (required)\nobjects: list -- which objects (default: all visible meshes); groups stand for the meshes under them\nformat: enum(glb|obj|stl|ply) -- override the extension\nscale: num = 1 -- multiply all coordinates (1000 turns metres into the millimetres slicers expect)",
         run: op_export,
     },
     OpDef {
         name: "render",
         cat: "file",
-        doc: "Writes a preview PNG, with the same options as the look tool (for pipelines without MCP).",
-        params: "path: str -- (required)\n*: json -- look options: target, views, shading, labels, object, selection, isolate, distance, grid, max_size",
+        doc: "Writes a preview PNG, with the same options as the look tool (for pipelines without MCP); with animation, an animated PNG of the frame range that browsers play.",
+        params: "path: str -- (required)
+            animation: bool = false -- render every frame of the range into one animated PNG (default size 384 px)
+            step: int = 1 -- with animation: render every n-th frame
+            *: json -- look options: target, views, shading (default here: rendered when the scene has lights), labels, object, selection, isolate, distance, grid, bones (default false here), max_size, frames",
         run: op_render,
     },
 ];
@@ -1388,6 +1874,197 @@ mod tests {
         assert_eq!(out["location"], json!([2.0, 0.0, 1.0]));
         let err = run_op(&mut s, &json!({"op": "add_cube", "sise": 2})).unwrap_err();
         assert!(err.contains("did you mean 'size'"), "{err}");
+    }
+
+    #[test]
+    fn keyframes_pose_objects_and_children() {
+        let mut s = Scene::default();
+        run(&mut s, json!({"op": "add_empty", "name": "Arm", "location": [0, 0, 1]}));
+        run(&mut s, json!({"op": "add_cube", "name": "Hand", "size": 0.2, "location": [1, 0, 1], "parent": "Arm"}));
+        run(&mut s, json!({"op": "keyframe", "object": "Arm", "frame": 1, "rotation": [0, 0, 0], "interpolation": "linear"}));
+        let r = run(&mut s, json!({"op": "keyframe", "object": "Arm", "frame": 25, "rotation": [0, 0, 90]}));
+        assert_eq!((r["keys"]["rotation"].as_u64(), r["range"][1].as_f64()), (Some(2), Some(25.0)));
+        assert_eq!(s.objects[0].rotation, V3::ZERO, "keying frame 25 leaves the scene on frame 1");
+        run(&mut s, json!({"op": "set_scene", "frame": 13}));
+        assert!((s.objects[0].rotation.z - 45.0).abs() < 1e-9, "linear: halfway at frame 13");
+        run(&mut s, json!({"op": "set_scene", "frame": 25}));
+        let hand = s.world_matrix(1).transform_point3(V3::ZERO);
+        assert!((hand - V3::new(0.0, 1.0, 1.0)).length() < 1e-9, "the child swings with its parent: {hand}");
+        assert!((s.world_matrix_at(1, 25.0).transform_point3(V3::ZERO) - hand).length() < 1e-12);
+        let t = run(&mut s, json!({"op": "transform", "object": "Arm", "rotate": [0, 0, 10]}));
+        assert!(t["note"].as_str().unwrap().starts_with("rotation has keyframes"), "{t}");
+        // a keyed mesh refuses to bake the transform its keys drive
+        run(&mut s, json!({"op": "keyframe", "object": "Hand", "frame": 1, "scale": [1, 1, 1]}));
+        let e = run_op(&mut s, &json!({"op": "apply_transform", "object": "Hand"})).unwrap_err();
+        assert!(e.contains("scale keyframes"), "{e}");
+        // an animated copy follows the same motion, shifted
+        run(&mut s, json!({"op": "keyframe", "object": "Hand", "frame": 1, "location": [1, 0, 0]}));
+        run(&mut s, json!({"op": "duplicate", "object": "Hand", "name": "Hand2", "offset": [0, 0, 2]}));
+        run(&mut s, json!({"op": "set_scene", "frame": 1}));
+        assert_eq!(s.objects[2].location, V3::new(1.0, 0.0, 2.0));
+        let d = run(&mut s, json!({"op": "keyframe_delete", "object": "Arm", "frame": 25}));
+        assert_eq!(d["keys_left"], 1);
+        let e = run_op(&mut s, &json!({"op": "keyframe_delete", "object": "Arm", "frame": 7})).unwrap_err();
+        assert!(e.contains("frames [1.0]"), "{e}");
+        // cameras key the rotation that looks at a point, unwound to the nearest turn
+        run(&mut s, json!({"op": "add_camera", "name": "Cam", "location": [0.1, 5, 1], "look_at": [0, 0, 1]}));
+        let k = run(&mut s, json!({"op": "keyframe", "frame": 1, "look_at": [0, 0, 1]}));
+        assert!((k["keyed"]["rotation"][2].as_f64().unwrap() - 178.8542).abs() < 1e-3, "{k}");
+        // just past due south the matrix says -178.85°; the key continues from 178.85° instead
+        let k = run(&mut s, json!({"op": "keyframe", "frame": 25, "location": [-0.1, 5, 1], "look_at": [0, 0, 1]}));
+        let z = k["keyed"]["rotation"][2].as_f64().unwrap();
+        assert!((z - 181.1458).abs() < 1e-3, "a small step on, not a turn back round: {z}");
+    }
+
+    #[test]
+    fn edits_around_keyframes_keep_the_motion() {
+        let mut s = Scene::default();
+        run(&mut s, json!({"op": "add_empty", "name": "Rig"}));
+        run(&mut s, json!({"op": "keyframe", "frame": 1, "location": [0, 0, 0], "interpolation": "linear"}));
+        run(&mut s, json!({"op": "keyframe", "frame": 25, "location": [10, 0, 0]}));
+        run(&mut s, json!({"op": "add_camera", "name": "Cam", "location": [0, -5, 0], "parent": "Rig"}));
+        // keying frame 25 aims from where the rig has carried the camera by then
+        let k = run(&mut s, json!({"op": "keyframe", "frame": 25, "look_at": [10, 0, 0]}));
+        let r: Vec<f64> = k["keyed"]["rotation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!((V3::from_slice(&r) - V3::new(90.0, 0.0, 0.0)).length() < 1e-9, "{k}");
+        assert_eq!(s.objects[0].location, V3::ZERO, "the rig is back on frame 1");
+        let e = run_op(&mut s, &json!({"op": "keyframe", "rotation": [0, 0, 0], "look_at": [0, 0, 0]})).unwrap_err();
+        assert!(e.contains("not both"), "{e}");
+        let e = run_op(&mut s, &json!({"op": "keyframe", "frame": 25, "location": [1, 2, 3], "look_at": [11, 2, 3]})).unwrap_err();
+        assert!(e.contains("own position"), "{e}");
+        assert_eq!((s.objects[0].location, s.objects[1].location), (V3::ZERO, V3::new(0.0, -5.0, 0.0)), "a failed key changes nothing");
+        // values and channels add up
+        let k = run(&mut s, json!({"op": "keyframe", "frame": 5, "location": [0, -5, 0], "channels": ["scale"]}));
+        assert_eq!(k["keyed"].as_object().unwrap().len(), 2, "{k}");
+        // a keyed object can't keep its place under a new parent, but can take the new one's space
+        run(&mut s, json!({"op": "add_empty", "name": "Other", "location": [0, 0, 3]}));
+        let e = run_op(&mut s, &json!({"op": "set_object", "object": "Cam", "parent": "Other"})).unwrap_err();
+        assert!(e.contains("keep_transform: false"), "{e}");
+        run(&mut s, json!({"op": "set_object", "object": "Cam", "parent": "Other", "keep_transform": false}));
+        // clearing keys that aren't there is fine; deleting a missing frame says what exists
+        run(&mut s, json!({"op": "keyframe_delete", "object": "Other"}));
+        assert!(run_op(&mut s, &json!({"op": "keyframe_delete", "object": "Other", "frame": 3})).is_err());
+        // moving a parent's origin leaves its children where they were, on every frame
+        run(&mut s, json!({"op": "add_cube", "name": "Base", "size": 2}));
+        run(&mut s, json!({"op": "add_cube", "name": "Kid", "size": 0.5, "location": [3, 0, 0], "parent": "Base"}));
+        run(&mut s, json!({"op": "keyframe", "frame": 1, "location": [3, 0, 0]}));
+        run(&mut s, json!({"op": "keyframe", "frame": 10, "location": [3, 0, 2]}));
+        let kid = s.index("Kid").unwrap();
+        let path = |s: &Scene| [1.0, 5.0, 10.0].map(|f| s.world_matrix_at(kid, f).transform_point3(V3::ZERO));
+        let before = path(&s);
+        run(&mut s, json!({"op": "set_origin", "object": "Base", "to": "point", "point": [1, 0, 0]}));
+        assert_eq!(s.objects[s.index("Base").unwrap()].location, V3::new(1.0, 0.0, 0.0));
+        assert!(before.iter().zip(path(&s)).all(|(a, b)| (*a - b).length() < 1e-9), "{before:?} vs {:?}", path(&s));
+        let e = run_op(&mut s, &json!({"op": "apply_transform", "object": "Base"})).unwrap_err();
+        assert!(e.contains("'Kid' has keyframes"), "{e}");
+    }
+
+    #[test]
+    fn animated_glb_and_previews() {
+        let mut s = Scene::default();
+        run(&mut s, json!({"op": "add_cube", "name": "Box"}));
+        run(&mut s, json!({"op": "add_light", "type": "spot", "location": [0, -4, 4], "look_at": [0, 0, 0]}));
+        run(&mut s, json!({"op": "keyframe", "object": "Box", "frame": 1, "location": [0, 0, 0]}));
+        run(&mut s, json!({"op": "keyframe", "object": "Box", "frame": 12, "location": [0, 0, 3]}));
+        let dir = std::env::temp_dir().join(format!("polyforge-anim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let out = run(&mut s, json!({"op": "export", "path": p("a.glb"), "objects": ["Box", "Spot"]}));
+        assert_eq!(out["animation"]["moving"], json!(["Box"]));
+        assert_eq!(out["cameras_and_lights"], json!(["Spot"]));
+        let bytes = std::fs::read(p("a.glb")).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("\"animations\"") && text.contains("KHR_lights_punctual"), "animation and light in the file");
+        let obj = run(&mut s, json!({"op": "export", "path": p("a.obj")}));
+        assert!(obj["animation"].as_str().unwrap().contains("frame 1 was exported"), "{obj}");
+        let (png, caption) = crate::look::look(&s, json!({"frames": [1, 6, 12], "max_size": 256}).as_object().unwrap()).unwrap();
+        assert!(png.starts_with(b"\x89PNG") && caption.contains("3 frames (1, 6, 12)"), "{caption}");
+        assert!(crate::look::look(&s, json!({"frames": [1], "views": ["front", "top"]}).as_object().unwrap()).is_err());
+        let r = run(&mut s, json!({"op": "render", "path": p("a.png"), "animation": true, "step": 3, "max_size": 128}));
+        assert!(r["info"].as_str().unwrap().contains("4 frames (1 to 10, every 3)"), "{r}");
+        let apng = std::fs::read(p("a.png")).unwrap();
+        assert!(apng.windows(4).any(|w| w == b"acTL"), "an animated PNG");
+        let lit = |s: &Scene| crate::look::look(s, json!({"shading": "rendered", "frames": [1, 12], "max_size": 128}).as_object().unwrap()).unwrap().1;
+        assert!(!lit(&s).contains("No visible lights"), "the spot lights it");
+        let mut dark = Scene::default();
+        run(&mut dark, json!({"op": "add_cube"}));
+        assert!(lit(&dark).contains("No visible lights"));
+        assert_eq!(run(&mut dark, json!({"op": "set_scene", "world": [0.2, 0.3, 0.4]}))["world"], json!([0.2, 0.3, 0.4]));
+        assert_eq!(dark.world, Some([0.2, 0.3, 0.4]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rigs_shape_keys_and_their_glb() {
+        let mut s = Scene::default();
+        let bones = json!([{"name": "low", "head": [0, 0, 0], "tail": [0, 0, 1]}, {"name": "up", "head": [0, 0, 1], "tail": [0, 0, 2], "parent": "low"}]);
+        run(&mut s, json!({"op": "add_armature", "name": "Rig", "bones": bones}));
+        run(&mut s, json!({"op": "add_cube", "name": "Body", "dimensions": [0.4, 0.4, 2], "location": [0, 0, 1]}));
+        run(&mut s, json!({"op": "subdivide", "cuts": 3}));
+        let out = run(&mut s, json!({"op": "skin", "armature": "Rig", "weights": "rigid"}));
+        assert!(out["verts_per_bone"].as_object().unwrap().values().all(|n| n.as_u64() > Some(0)), "{out}");
+        let body = s.index("Body").unwrap();
+        assert_eq!((s.objects[body].modifiers[0].kind.as_str(), s.objects[body].parent.as_deref()), ("armature", Some("Rig")));
+        run(&mut s, json!({"op": "keyframe", "object": "Rig", "bone": "up", "frame": 1, "rotation": [0, 0, 0]}));
+        run(&mut s, json!({"op": "keyframe", "object": "Rig", "bone": "up", "frame": 10, "rotation": [90, 0, 0]}));
+        let top = |at: f64| {
+            let m = s.evaluated_with(body, &crate::scene::Eval { at: Some(at), ..Default::default() }).unwrap();
+            m.verts.iter().map(|p| p.z).fold(f64::MIN, f64::max)
+        };
+        // object space, origin at the middle: the top at z 1 folds down to the bend's height
+        assert!(top(1.0) > 0.99 && top(10.0) < 0.5, "the upper bone bends the top over: {} {}", top(1.0), top(10.0));
+        let k = run(&mut s, json!({"op": "shape_key", "object": "Body", "name": "Bulge", "ops": [{"op": "move", "verts": {"where": "z > 1.9"}, "by": [0.5, 0, 0]}]}));
+        assert!(k["moved_verts"].as_u64() > Some(0), "{k}");
+        let before = serde_json::to_string(&s).unwrap();
+        let e = run_op(&mut s, &json!({"op": "subdivide", "object": "Body", "cuts": 1})).unwrap_err();
+        assert!(e.contains("shape keys"), "{e}");
+        assert_eq!(serde_json::to_string(&s).unwrap(), before, "a refused op changes nothing");
+        run(&mut s, json!({"op": "keyframe", "object": "Body", "shape_key": "Bulge", "frame": 1, "value": 0}));
+        run(&mut s, json!({"op": "keyframe", "object": "Body", "shape_key": "Bulge", "frame": 10, "value": 1}));
+        let path = std::env::temp_dir().join(format!("polyforge-rig-{}.glb", std::process::id())).to_string_lossy().into_owned();
+        let out = run(&mut s, json!({"op": "export", "path": path}));
+        assert_eq!((&out["skinned"], &out["shape_keys"], &out["bones"]), (&json!(["Body"]), &json!(["Body"]), &json!(2)), "{out}");
+        assert_eq!(out["animation"]["moving"], json!(["Rig", "Body"]));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let j: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+        assert_eq!((j["skins"][0]["joints"].as_array().map(Vec::len), &j["meshes"][0]["extras"]["targetNames"]), (Some(2), &json!(["Bulge"])));
+        let paths: Vec<&str> = j["animations"][0]["channels"].as_array().unwrap().iter().filter_map(|c| c["target"]["path"].as_str()).collect();
+        assert!(paths.contains(&"weights") && paths.contains(&"rotation"), "{paths:?}");
+        run(&mut s, json!({"op": "add_cube", "name": "Hat", "size": 0.2, "location": [0, 0, 2.2], "parent": "Rig", "parent_bone": "up"}));
+        let hat = s.index("Hat").unwrap();
+        let w = s.world_matrix(hat);
+        run(&mut s, json!({"op": "edit_bones", "object": "Rig", "delete": ["up"]}));
+        assert!(s.objects[hat].parent_bone.is_none() && s.world_matrix(hat).abs_diff_eq(w, 1e-9), "re-hung on the armature in place");
+    }
+
+    #[test]
+    fn rig_edge_cases() {
+        let mut s = Scene::default();
+        let bones = json!([{"name": "arm.L", "head": [0, 0, 1], "tail": [1, 0, 1]}, {"name": "arm.R", "head": [0, 0, 1], "tail": [-1, 0, 1]}]);
+        run(&mut s, json!({"op": "add_armature", "name": "Rig", "bones": bones}));
+        run(&mut s, json!({"op": "add_cube", "name": "Body", "dimensions": [1, 0.3, 0.3], "location": [0.5, 0, 1]}));
+        run(&mut s, json!({"op": "subdivide", "cuts": 3}));
+        run(&mut s, json!({"op": "set_origin", "to": "cursor"}));
+        run(&mut s, json!({"op": "modifier_add", "type": "mirror"}));
+        // the armature goes after the mirror, so the mirrored half follows its own bone
+        let out = run(&mut s, json!({"op": "skin", "armature": "Rig"}));
+        assert!(out["verts_per_bone"].as_object().unwrap().values().all(|n| n.as_u64() > Some(0)), "{out}");
+        run(&mut s, json!({"op": "modifier_add", "type": "subdivision"}));
+        let body = s.index("Body").unwrap();
+        let kinds: Vec<&str> = s.objects[body].modifiers.iter().map(|m| m.kind.as_str()).collect();
+        assert_eq!(kinds, ["mirror", "subdivision", "armature"]);
+        // a bone scaled to zero can't take a child, and nothing turns NaN
+        run(&mut s, json!({"op": "pose", "object": "Rig", "bone": "arm.L", "scale": [0, 0, 0]}));
+        let e = run_op(&mut s, &json!({"op": "add_cube", "name": "Pop", "parent": "Rig", "parent_bone": "arm.L"})).unwrap_err();
+        assert!(e.contains("scaled to zero"), "{e}");
+        let e = run_op(&mut s, &json!({"op": "shape_key", "object": "Body", "name": "k", "value": 2})).unwrap_err();
+        assert!(e.contains("from 0 to 1"), "{e}");
+        // deleting the armature drops its modifier instead of breaking the mesh
+        let out = run(&mut s, json!({"op": "delete", "object": "Rig"}));
+        assert_eq!(out["modifiers_removed"], json!(["Body: Armature"]));
+        assert!(s.evaluated(body).is_ok());
     }
 
     #[test]

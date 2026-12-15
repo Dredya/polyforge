@@ -8,7 +8,7 @@ use crate::{Doc, Object, Result, baked, clean_ring};
 
 /// ASCII PLY of every object, transforms baked in.
 pub fn write_ply(doc: &Doc) -> Vec<u8> {
-    let meshes: Vec<Mesh> = doc.objects.iter().map(|o| baked(o, &M4::IDENTITY)).collect();
+    let meshes: Vec<Mesh> = (0..doc.objects.len()).map(|k| baked(doc, k, &M4::IDENTITY)).collect();
     let nv: usize = meshes.iter().map(|m| m.verts.len()).sum();
     let nf: usize = meshes.iter().map(|m| m.faces.len()).sum();
     let count = if meshes.iter().flat_map(|m| &m.faces).any(|f| f.len() > 255) { "int" } else { "uchar" };
@@ -207,7 +207,7 @@ pub fn read_ply(bytes: &[u8]) -> Result<Doc> {
             mesh.add_face(ring.into_iter().map(|c| c.0).collect());
         }
     }
-    Ok(Doc { objects: vec![Object { name: "PLY".into(), mesh, matrix: M4::IDENTITY, materials: vec![] }], materials: vec![] })
+    Ok(Doc { objects: vec![Object { name: "PLY".into(), mesh, matrix: M4::IDENTITY, materials: vec![], ..Default::default() }], ..Default::default() })
 }
 
 #[cfg(test)]
@@ -217,9 +217,9 @@ mod tests {
 
     #[test]
     fn ascii_round_trip_merges_objects_with_transforms() {
-        let a = Object { name: "a".into(), mesh: prim::cube(2.0), matrix: M4::IDENTITY, materials: vec![] };
-        let b = Object { name: "b".into(), mesh: prim::plane(1.0), matrix: M4::from_translation(V3::new(5., 0., 0.)), materials: vec![] };
-        let d = read_ply(&write_ply(&Doc { objects: vec![a, b], materials: vec![] })).unwrap();
+        let a = Object { name: "a".into(), mesh: prim::cube(2.0), matrix: M4::IDENTITY, materials: vec![], ..Default::default() };
+        let b = Object { name: "b".into(), mesh: prim::plane(1.0), matrix: M4::from_translation(V3::new(5., 0., 0.)), materials: vec![], ..Default::default() };
+        let d = read_ply(&write_ply(&Doc { objects: vec![a, b], materials: vec![], ..Default::default() })).unwrap();
         let m = &d.objects[0].mesh;
         assert_eq!((m.verts.len(), m.faces.len()), (12, 7));
         assert_eq!(m.faces[6].verts, vec![8, 9, 11, 10]);

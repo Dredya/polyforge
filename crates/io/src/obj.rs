@@ -13,8 +13,8 @@ pub fn write_obj(doc: &Doc, mtl_file_name: &str) -> (String, String) {
     let default = names.pop().unwrap_or_default();
     let mut obj = format!("# polyforge\nmtllib {}\n", one_line(mtl_file_name));
     let (mut vbase, mut tbase, mut nbase, mut need_default) = (1, 1, 1, false);
-    for o in &doc.objects {
-        let m = baked(o, &TO_Y_UP);
+    for (k, o) in doc.objects.iter().enumerate() {
+        let m = baked(doc, k, &TO_Y_UP);
         writeln!(obj, "o {}", one_line(&o.name)).unwrap();
         for p in &m.verts {
             writeln!(obj, "v {} {} {}", num(p.x), num(p.y), num(p.z)).unwrap();
@@ -219,13 +219,13 @@ impl Part {
             self.mesh.faces.iter_mut().filter(|f| f.mat == usize::MAX).for_each(|f| f.mat = slot);
         }
         let name = if self.name.is_empty() { "Object".into() } else { self.name };
-        doc.objects.push(Object { name, mesh: self.mesh, matrix: polyforge_mesh::M4::IDENTITY, materials: self.slots });
+        doc.objects.push(Object { name, mesh: self.mesh, matrix: polyforge_mesh::M4::IDENTITY, materials: self.slots, ..Default::default() });
     }
 }
 
 /// One object per `o`/`g` group; `mtl` supplies the materials `usemtl` names.
 pub fn read_obj(obj: &str, mtl: Option<&str>) -> Result<Doc> {
-    let mut doc = Doc { objects: vec![], materials: mtl.map(read_mtl).transpose()?.unwrap_or_default() };
+    let mut doc = Doc { materials: mtl.map(read_mtl).transpose()?.unwrap_or_default(), ..Default::default() };
     let mut by_name: HashMap<String, usize> = doc.materials.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect();
     let (mut pos, mut uvs) = (Vec::<V3>::new(), Vec::<V2>::new());
     let (mut part, mut default) = (Part::new("", false), None);
@@ -371,10 +371,11 @@ mod tests {
         };
         Doc {
             objects: vec![
-                Object { name: "Cube".into(), mesh: cube, matrix: M4::from_translation(V3::new(0., 0., 1.)), materials: vec![0, 1] },
-                Object { name: "Plane".into(), mesh: plane, matrix: M4::from_scale(V3::new(-1., 1., 1.)), materials: vec![] },
+                Object { name: "Cube".into(), mesh: cube, matrix: M4::from_translation(V3::new(0., 0., 1.)), materials: vec![0, 1], ..Default::default() },
+                Object { name: "Plane".into(), mesh: plane, matrix: M4::from_scale(V3::new(-1., 1., 1.)), materials: vec![], ..Default::default() },
             ],
             materials: vec![red, Material { name: "Red Paint".into(), ..Default::default() }],
+            ..Default::default()
         }
     }
 

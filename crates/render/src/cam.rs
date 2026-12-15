@@ -87,6 +87,17 @@ impl Cam {
         let (x, y) = if self.persp { (p.x / z, p.y / z) } else { (p.x, p.y) };
         Some([(self.cx + self.focal * x) as f32, (self.cy - self.focal * y) as f32, key(z, self.persp)])
     }
+
+    /// The camera-space point at sample position (x, y) with depth key `k`: `project` undone.
+    pub fn unproject(&self, x: f64, y: f64, k: f32) -> V3 {
+        let (u, v) = ((x - self.cx) / self.focal, (self.cy - y) / self.focal);
+        if self.persp {
+            let z = -1.0 / k as f64;
+            V3::new(u * z, v * z, -z)
+        } else {
+            V3::new(u, v, -(k as f64))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +156,15 @@ mod tests {
         assert!(x.abs() < 1e-3 && y.abs() < 1e-3);
         assert!(screen(&c, V3::Z).1 < 0.0, "+Z is up on screen");
         assert!(c.project(c.view.transform_point3(V3::new(0., -20., 0.))).is_none(), "behind the camera is clipped");
+    }
+
+    #[test]
+    fn unproject_undoes_project() {
+        for c in [cam("front"), cam("three_quarter")] {
+            let p = c.view.transform_point3(V3::new(0.3, -0.2, 0.7));
+            let s = c.project(p).unwrap();
+            let q = c.unproject(s[0] as f64, s[1] as f64, s[2]);
+            assert!(p.distance(q) < 1e-5, "{p} vs {q}");
+        }
     }
 }

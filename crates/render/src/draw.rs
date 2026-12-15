@@ -8,6 +8,7 @@ use polyforge_mesh::{M3, Mesh, Sel, V3, ek, geom};
 
 use crate::cam::Cam;
 use crate::font::{Tile, draw_text, text_size};
+use crate::light::{self, Surf};
 use crate::raster::{Frame, Pen, SS, Sv};
 use crate::{Item, Labels, Options, Shading, View};
 
@@ -15,7 +16,7 @@ use crate::{Item, Labels, Options, Shading, View};
 pub(crate) const BG: [f32; 3] = [0.40, 0.40, 0.40];
 const MISSING: [f32; 3] = [0.8; 3];
 const EDGE: [u8; 3] = [12, 12, 14];
-const ORANGE: [u8; 3] = [255, 140, 20];
+pub(crate) const ORANGE: [u8; 3] = [255, 140, 20];
 const BACKFACE: [f32; 3] = [0.85, 0.08, 0.08];
 const GRID: [u8; 3] = [150, 150, 150];
 const AXIS_X: [u8; 3] = [225, 60, 60];
@@ -42,10 +43,20 @@ pub(crate) fn bounds(items: &[Item]) -> Option<(V3, V3)> {
 pub(crate) fn tile(items: &[Item], opts: &Options, view: &View, target: (V3, V3), tw: usize, th: usize) -> Vec<[u8; 3]> {
     let (sw, sh) = (tw * SS, th * SS);
     let cam = Cam::new(view, target, sw as f64, sh as f64);
-    let mut fb = Frame::new(sw, sh, cam.persp, cam.focal, BG);
+    let rendered = opts.shading == Shading::Rendered;
+    let mut fb = Frame::new(sw, sh, cam.persp, cam.focal, if rendered { opts.world.map(to_srgb) } else { BG });
     let preps: Vec<Prep> = items.iter().map(|it| Prep::new(it, &cam)).collect();
+    // Rendered draws a G-buffer first (world normals in `color`, faces in `ids`), then lights it.
+    let mut surfs = vec![];
+    if rendered {
+        fb.ids = vec![0; sw * sh];
+    }
     for (it, p) in items.iter().zip(&preps) {
-        surfaces(&mut fb, &cam, it, p, opts.shading);
+        surfaces(&mut fb, &cam, it, p, opts.shading, &mut surfs);
+    }
+    if rendered {
+        let meshes: Vec<&Mesh> = preps.iter().map(|p| &*p.mesh).collect();
+        light::shade(&mut fb, &cam, &surfs, items, &meshes, opts);
     }
     if opts.grid {
         grid(&mut fb, &cam, target);
@@ -121,7 +132,7 @@ fn sanitize(m: &Mesh) -> Cow<'_, Mesh> {
     Cow::Owned(c)
 }
 
-fn to_srgb(c: f32) -> f32 {
+pub(crate) fn to_srgb(c: f32) -> f32 {
     static LUT: LazyLock<Vec<f32>> = LazyLock::new(|| {
         (0..4096)
             .map(|i| {
@@ -139,16 +150,19 @@ fn lit(base: [f32; 3], n: V3) -> [f32; 3] {
     base.map(|c| to_srgb(c * l))
 }
 
-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+pub(crate) fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-fn unit(c: [u8; 3]) -> [f32; 3] {
+pub(crate) fn unit(c: [u8; 3]) -> [f32; 3] {
     c.map(|v| v as f32 / 255.0)
 }
 
-fn surfaces(fb: &mut Frame, cam: &Cam, it: &Item, p: &Prep, shading: Shading) {
+/// Fills the item's faces; `Shading::Rendered` writes world-space normals as colours and adds
+/// each face to `surfs` (its index goes to `fb.ids`).
+fn surfaces(fb: &mut Frame, cam: &Cam, it: &Item, p: &Prep, shading: Shading, surfs: &mut Vec<Surf>) {
     let alpha = if shading == Shading::Xray { XRAY_ALPHA } else { 1.0 };
+    let to_world = M3::from_mat4(cam.view).transpose(); // the view is a rotation and a shift
     let (mut pts, mut tris) = (Vec::new(), Vec::new());
     for (fi, f) in p.mesh.faces.iter().enumerate() {
         pts.clear();
@@ -161,11 +175,14 @@ fn surfaces(fb: &mut Frame, cam: &Cam, it: &Item, p: &Prep, shading: Shading) {
         let base = it.colors.get(f.mat).map_or(MISSING, |c| [c[0], c[1], c[2]]);
         let tint = p.sel_faces.get(fi).copied().unwrap_or(false);
         let shade = |nv: V3| {
+            let nv = if front { nv } else { -nv };
             let c = match shading {
                 Shading::Normals if !front => BACKFACE,
                 Shading::Normals => [nv.x, nv.y, nv.z].map(|v| v as f32 * 0.5 + 0.5),
-                Shading::Wireframe => mix(BG, lit(base, if front { nv } else { -nv }), 0.3),
-                Shading::Solid | Shading::Xray => lit(base, if front { nv } else { -nv }),
+                Shading::Wireframe => mix(BG, lit(base, nv), 0.3),
+                Shading::Solid | Shading::Xray => lit(base, nv),
+                // The world-space normal, lit (and tinted) per sample once all surfaces are drawn.
+                Shading::Rendered => return (to_world * nv).as_vec3().to_array(),
             };
             if tint { mix(c, unit(ORANGE), 0.35) } else { c }
         };
@@ -174,6 +191,14 @@ fn surfaces(fb: &mut Frame, cam: &Cam, it: &Item, p: &Prep, shading: Shading) {
         let flat = shade(n);
         let normals = p.normals.as_ref().filter(|_| f.smooth).map(|ns| &ns[fi]);
         let corner = |c: usize| normals.map(|ns| ns[c]).filter(|nv| *nv != V3::ZERO).map_or(flat, shade);
+        if shading == Shading::Rendered {
+            // Twice the longest edge the smooth normals bend along (see `Surf::slack`).
+            let k = pts.len();
+            let bent = |i: usize| normals.is_some_and(|ns| ns[i].dot(ns[(i + 1) % k]) < 0.9999);
+            let slack = 2.0 * (0..k).filter(|&i| bent(i)).map(|i| pts[i].distance(pts[(i + 1) % k])).fold(0.0, f64::max);
+            fb.face = surfs.len() as u32;
+            surfs.push(Surf { albedo: base, n: to_world * if front { n } else { -n }, slack, tint });
+        }
         tris.clear();
         if f.verts.len() == 3 {
             tris.push([0, 1, 2]);
@@ -256,17 +281,20 @@ fn edges(fb: &mut Frame, cam: &Cam, it: &Item, p: &Prep, shading: Shading) {
         Shading::Solid | Shading::Normals => (0.45, 1, 12.0, 0.0),
         Shading::Wireframe => (0.9, 2, 0.0, 0.0),
         Shading::Xray => (0.85, 2, 0.0, 0.3),
+        Shading::Rendered => (0.0, 1, 0.0, 0.0), // only the selection
     };
     let pen = Pen { rgb: EDGE, alpha: [alpha; 2], width, hidden };
-    // Shared edges are drawn once per face: the ink layer keeps the strongest, so that's free.
-    for f in &p.mesh.faces {
-        for (a, b) in f.edges() {
-            segment(fb, cam, p.pts[a], p.pts[b], pen, fade, 3.0);
+    if shading != Shading::Rendered {
+        // Shared edges are drawn once per face: the ink layer keeps the strongest, so that's free.
+        for f in &p.mesh.faces {
+            for (a, b) in f.edges() {
+                segment(fb, cam, p.pts[a], p.pts[b], pen, fade, 3.0);
+            }
         }
-    }
-    let wire = Pen { alpha: [0.9; 2], width: 2, ..pen };
-    for e in &p.mesh.edges {
-        segment(fb, cam, p.pts[e[0]], p.pts[e[1]], wire, 0.0, 3.0);
+        let wire = Pen { alpha: [0.9; 2], width: 2, ..pen };
+        for e in &p.mesh.edges {
+            segment(fb, cam, p.pts[e[0]], p.pts[e[1]], wire, 0.0, 3.0);
+        }
     }
     if let Some(sel) = it.sel {
         let pen = Pen { rgb: ORANGE, alpha: [1.0; 2], width: 3, hidden: hidden.max(0.0) * 1.5 };

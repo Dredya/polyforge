@@ -5,13 +5,17 @@
 //!   polyforge ops [NAME]                              op reference
 //!   polyforge guide [TOPIC]                           agent guides
 
+mod anim;
 mod args;
 mod edit_ops;
+mod export;
 mod guides;
 mod info;
 mod look;
 mod mcp;
 mod modifiers;
+mod rig;
+mod rig_ops;
 mod ops;
 mod scene;
 mod selector;

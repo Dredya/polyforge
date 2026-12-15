@@ -45,6 +45,11 @@ it as above and `apply_transform`.
 
 - The first camera becomes the scene camera; `look(views=["camera"])` shows its framing.
 - Lens: 24 mm or wider for interiors, 35–50 mm for natural views, 85 mm+ for products.
+- Lights (`add_light`: point, sun, spot, with `look_at`) use Blender's units: watts for point
+  and spot (1000 is Blender's default), W/m² for a sun (3 to 5 is bright daylight). They travel
+  to engines in GLB exports. `look(shading="rendered")` shows them with their shadows, and
+  `render` uses that shading by default when the scene has lights. `set_scene` with `world`
+  sets the background and soft all-round light (Blender's 0.05 grey by default).
 - Keep the subject off-centre (rule of thirds), with foreground, middle ground and background.
 - Small things cluster against larger ones; props rest on surfaces, not near them.
 
@@ -53,5 +58,6 @@ it as above and `apply_transform`.
 - `look` defaults to one three-quarter view. `views: ["front", "right", "top", "three_quarter"]`
   checks proportions from all sides; `["top"]` checks layout and spacing.
 - `target: ["Chair"]` frames one object; `isolate: true` hides the rest.
-- `shading: "wireframe"` shows topology, `"xray"` hidden parts, `"normals"` flipped faces (red).
+- `shading: "wireframe"` shows topology, `"xray"` hidden parts, `"normals"` flipped faces (red),
+  `"rendered"` the scene's own lights and shadows.
 - Images stay in the conversation: `max_size: 384` is enough for routine checks.

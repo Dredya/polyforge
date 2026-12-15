@@ -2,6 +2,7 @@
 //! cables).
 
 mod deform;
+mod skin;
 mod sweep;
 mod uv;
 
@@ -75,4 +76,20 @@ pub fn sweep(profile: &[V2], path: &[V3], closed: bool, caps: bool) -> Result<Me
 /// sweeping cables and handles along a few control points.
 pub fn smooth_path(points: &[V3], resolution: usize, closed: bool) -> Vec<V3> {
     sweep::smooth_path(points, resolution, closed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// Bone heat diffusion, as Blender's With Automatic Weights: weights blend smoothly across
+    /// joints and follow the surface, so a bone hidden behind another part doesn't reach it.
+    Heat,
+    /// Every vertex wholly to the bone whose segment is closest (rigid mechanical parts).
+    Nearest,
+}
+
+/// Automatic skin weights for `m` from bone segments `(head, tail)` in the mesh's own space.
+/// Per vertex: up to 4 `(bone index, weight)` pairs, heaviest first, summing to 1. Loose
+/// vertices, and parts that see no bone, fall back to the nearest bone.
+pub fn skin_weights(m: &Mesh, bones: &[(V3, V3)], binding: Binding) -> Result<Vec<Vec<(usize, f32)>>> {
+    skin::skin_weights(m, bones, binding)
 }

@@ -1,0 +1,31 @@
+[
+  {"op": "material", "name": "Grass", "base_color": "#5b8c3a", "roughness": 0.9},
+  {"op": "material", "name": "Plaster", "base_color": "#e8e0cf", "roughness": 0.8},
+  {"op": "material", "name": "Roof", "base_color": "#9c3b2a", "roughness": 0.6},
+  {"op": "material", "name": "Wood", "base_color": "#8a6a45", "roughness": 0.7},
+
+  {"op": "add_cube", "name": "Ground", "dimensions": [14, 14, 0.2], "location": [0, 0, -0.1], "material": "Grass"},
+  {"op": "add_cone", "name": "Tower", "radius1": 1.3, "radius2": 0.75, "depth": 6, "vertices": 8, "location": [0, 0, 3], "material": "Plaster"},
+  {"op": "add_cone", "name": "Cap", "radius1": 1.0, "radius2": 0, "depth": 1.4, "vertices": 8, "location": [0, 0, 6.7], "material": "Roof"},
+
+  {"op": "add_empty", "name": "Rotor", "location": [0, -1.0, 5.6]},
+  {"op": "add_cylinder", "name": "Hub", "radius": 0.25, "depth": 0.5, "vertices": 12, "rotation": [90, 0, 0], "location": [0, -1.0, 5.6], "parent": "Rotor", "material": "Wood"},
+  {"op": "add_cube", "name": "Blade", "dimensions": [0.45, 0.06, 2.8], "location": [0, -1.2, 7.2], "parent": "Rotor", "material": "Wood"},
+  {"op": "add_cube", "name": "Blade", "dimensions": [0.45, 0.06, 2.8], "location": [1.6, -1.2, 5.6], "rotation": [0, 90, 0], "parent": "Rotor", "material": "Wood"},
+  {"op": "add_cube", "name": "Blade", "dimensions": [0.45, 0.06, 2.8], "location": [0, -1.2, 4.0], "parent": "Rotor", "material": "Wood"},
+  {"op": "add_cube", "name": "Blade", "dimensions": [0.45, 0.06, 2.8], "location": [-1.6, -1.2, 5.6], "rotation": [0, 90, 0], "parent": "Rotor", "material": "Wood"},
+
+  {"op": "add_light", "name": "Sun", "type": "sun", "power": 3, "location": [5, -5, 10], "look_at": [0, 0, 0]},
+  {"op": "add_camera", "name": "Cam", "location": [9, -11, 3], "look_at": [0, 0, 4], "lens": 27},
+
+  {"op": "set_scene", "fps": 24, "frame_start": 1, "frame_end": 96},
+  {"op": "keyframe", "object": "Rotor", "frame": 1, "rotation": [0, 0, 0], "interpolation": "linear"},
+  {"op": "keyframe", "object": "Rotor", "frame": 97, "rotation": [0, 360, 0], "interpolation": "linear"},
+  {"op": "keyframe", "object": "Cam", "frame": 1, "location": [9, -11, 3], "look_at": [0, 0, 4]},
+  {"op": "keyframe", "object": "Cam", "frame": 96, "location": [2, -9, 6.5], "look_at": [0, 0, 5]},
+
+  {"op": "scene_info"},
+  {"op": "render", "path": "windmill_frames.png", "views": ["camera"], "frames": [1, 33, 65, 96], "max_size": 768},
+  {"op": "render", "path": "windmill.png", "views": ["camera"], "animation": true, "step": 2},
+  {"op": "export", "path": "windmill.glb", "objects": ["Ground", "Tower", "Cap", "Rotor", "Cam", "Sun"]}
+]

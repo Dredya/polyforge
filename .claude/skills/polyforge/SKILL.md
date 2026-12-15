@@ -1,6 +1,6 @@
 ---
 name: polyforge
-description: Model, edit and export 3D assets with polyforge, the headless Blender-style modeler (MCP tools run, look, scene_info, inspect, ops_help, get_guide, undo; or the `polyforge run` CLI). Use for any request to build or change a 3D model, prop, blockout or scene with polyforge, to bevel/extrude/boolean/lathe geometry, or to export GLB, OBJ, STL or PLY from it.
+description: Model, animate and export 3D assets with polyforge, the headless Blender-style modeler (MCP tools run, look, scene_info, inspect, ops_help, get_guide, undo; or the `polyforge run` CLI). Use for any request to build or change a 3D model, prop, blockout or scene with polyforge, to bevel/extrude/boolean/lathe geometry, to keyframe objects, cameras or lights, or to export GLB (animated), OBJ, STL or PLY from it.
 ---
 
 # polyforge
@@ -43,6 +43,12 @@ Inside the repo, `.mcp.json` already registers it. Without MCP, the same ops run
   `modifier_apply` bakes them.
 - Rounded clean shapes: a coarse quad cage plus the `subdivision` modifier. Pipes, cables and
   handles: `add_sweep` along a path. Textures: `uv_unwrap` before export.
+- Animation: `keyframe` location/rotation/scale (or `look_at` for cameras) at a frame,
+  `set_scene` for frame/fps/range, rigid moving parts parented under keyed empties. Bodies that
+  bend get an armature: `add_armature` with bones, `skin` the mesh, `keyframe` with `bone`.
+  Blinks and squashes are `shape_key`s keyed by value. Check motion with
+  `look(frames=[1, 12, 24])`; `render` with `animation: true` writes an animated PNG, and `.glb`
+  export carries the hierarchy, skins, shape keys and motion.
 
 ## Guides
 
@@ -53,7 +59,8 @@ Load the one that fits the task before starting it (`get_guide(topic)`, or `poly
 | modeling | any modeling: chains, hard surface, subdivision, sweeps, deformers, symmetry, lathe, arrays, topology |
 | selection | choosing faces/edges/verts; every selector |
 | materials | colours and PBR values, per-face assignment, UV unwrapping |
-| scene | layout, grounding, cameras, organising, checking with look |
+| scene | layout, grounding, cameras, lights, organising, checking with look |
+| animation | keyframes, easing, pivots and parented rigs, camera moves, frame strips, animated PNG and GLB |
 | cleanup | doubles, normals, holes, non-manifold, boolean leftovers, remesh, decimate |
 | export | engines (GLB), 3D printing (STL units, closed meshes), OBJ, PLY |
 | pipeline | running ops from files, scripts and CI |

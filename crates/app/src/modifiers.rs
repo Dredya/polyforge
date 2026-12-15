@@ -8,7 +8,7 @@ use polyforge_surface as surface;
 use polyforge_topo as topo;
 
 use crate::args::{Args, Res};
-use crate::scene::{Modifier, Scene};
+use crate::scene::{Data, Eval, Modifier, Scene};
 
 pub struct ModDef {
     pub kind: &'static str,
@@ -105,6 +105,15 @@ pub const MODIFIERS: &[ModDef] = &[
             factor: num = 0.5 -- taper: extra scale at the top end (-1 makes a point); stretch: extra length",
     },
     ModDef {
+        kind: "armature",
+        doc: "Bends the mesh with an armature's bones (Blender's Armature modifier). Weights are automatic: bone heat as \
+              Blender's \"With Automatic Weights\", or rigid (each vertex follows its nearest bone, for mechanical parts). \
+              The skin op adds it and parents the mesh in one step. It stays last in the stack (modifier_add puts \
+              new modifiers before it), so previews bend the finished mesh, as the GLB does.",
+        params: "armature: str -- the armature (required)
+            weights: enum(auto|rigid) = auto -- auto: smooth bone-heat weights; rigid: each vertex fully on its nearest bone",
+    },
+    ModDef {
         kind: "displace",
         doc: "Pushes vertices along their normals by smooth noise: rocks, terrain, organic wobble. Needs enough \
               vertices (subdivide or subdivision first).",
@@ -129,8 +138,9 @@ fn axis_index(s: &str) -> Res<usize> {
     }
 }
 
-/// Applies one modifier to `m` (the mesh of object `i` as evaluated so far).
-pub fn apply(s: &Scene, i: usize, md: &Modifier, m: &mut Mesh, depth: usize) -> Res<()> {
+/// Applies one modifier to `m` (the mesh of object `i` as evaluated so far) at frame `at`
+/// (None: as the scene stands).
+pub fn apply(s: &Scene, i: usize, md: &Modifier, m: &mut Mesh, depth: usize, at: Option<f64>) -> Res<()> {
     let d = def(&md.kind)?;
     let a = Args::new(&md.kind, &md.params, d.params)?;
     // nothing to work on (an empty or wire-only mesh) is not an error: the object must still evaluate
@@ -188,8 +198,8 @@ pub fn apply(s: &Scene, i: usize, md: &Modifier, m: &mut Mesh, depth: usize) -> 
             if j == i {
                 return Err("boolean: an object can't cut itself".into());
             }
-            let mut other = s.evaluated_depth(j, depth + 1)?;
-            other.transform(&(s.world_matrix(i).inverse() * s.world_matrix(j)));
+            let mut other = s.evaluated_depth(j, &Eval { at, ..Default::default() }, depth + 1)?;
+            other.transform(&(s.chain_matrix(i, at).inverse() * s.chain_matrix(j, at)));
             let op = match a.choice("operation")?.as_str() {
                 "union" => topo::BoolOp::Union,
                 "intersect" => topo::BoolOp::Intersect,
@@ -243,6 +253,17 @@ pub fn apply(s: &Scene, i: usize, md: &Modifier, m: &mut Mesh, depth: usize) -> 
         "displace" => {
             let all: Vec<usize> = (0..m.verts.len()).collect();
             shape::displace(m, &all, a.f64("strength")?, a.f64("scale")?, a.int("seed")? as u64)?;
+        }
+        "armature" => {
+            let name = a.str("armature")?;
+            let j = s.index(&name).ok_or_else(|| format!("armature: no object named '{name}'"))?;
+            let Data::Armature { bones } = &s.objects[j].data else { return Err(format!("armature: '{name}' is not an armature")) };
+            if bones.is_empty() {
+                return Ok(());
+            }
+            let w = crate::rig::mesh_weights(s, i, j, m, at, a.choice("weights")? == "rigid")?;
+            let to_arm = s.chain_matrix(j, at).inverse() * s.chain_matrix(i, at);
+            crate::rig::deform(m, &w, &crate::rig::skin_matrices(bones, at), to_arm);
         }
         _ => unreachable!("every MODIFIERS entry is handled"),
     }

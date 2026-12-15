@@ -4,7 +4,7 @@
 //! converted on the way out and back in (x, y, z) ↔ (x, z, -y), as Blender's exporters do by
 //! default. STL and PLY stay Z up.
 
-use polyforge_mesh::{M4, Material, Mesh};
+use polyforge_mesh::{M4, Material, Mesh, V3};
 
 mod gltf;
 mod obj;
@@ -19,15 +19,27 @@ pub use stl::{read_stl, write_stl};
 /// Errors are messages for the agent, naming what is wrong in the file.
 pub type Result<T> = std::result::Result<T, String>;
 
-/// One mesh object with its transform and material slots.
+/// One node of the file: a mesh (an empty one for a bare transform such as a group or a
+/// bone), a camera or a light, placed relative to its parent.
+#[derive(Default)]
 pub struct Object {
     pub name: String,
     /// Final geometry in the object's own space (modifiers already applied).
     pub mesh: Mesh,
-    /// Object to world.
+    /// Object to its parent's space (to the world when it has none).
     pub matrix: M4,
     /// Material slot → index into `Doc::materials` (`Face::mat` indexes the slots).
     pub materials: Vec<usize>,
+    /// Index in `Doc::objects` of the object this one hangs from, which must come before it.
+    /// Only glTF keeps the tree; the other formats bake it into world positions.
+    pub parent: Option<usize>,
+    /// The camera or light this node is (glTF only).
+    pub kind: Option<NodeKind>,
+    /// Joints that bend the mesh (glTF only). glTF ignores a skinned mesh's own transform, so
+    /// give it world-space vertices, no parent and an identity matrix.
+    pub skin: Option<Skin>,
+    /// Shape keys, written as glTF morph targets.
+    pub morphs: Vec<Morph>,
 }
 
 /// Everything a file holds: objects and the materials they use.
@@ -35,6 +47,57 @@ pub struct Object {
 pub struct Doc {
     pub objects: Vec<Object>,
     pub materials: Vec<Material>,
+    /// Sampled motion; only glTF writes it.
+    pub anim: Option<Anim>,
+}
+
+impl Doc {
+    /// Object `k` to world: its matrix carried through its parents'.
+    pub fn world(&self, mut k: usize) -> M4 {
+        let mut m = self.objects[k].matrix;
+        while let Some(p) = self.objects[k].parent.filter(|&p| p < k) {
+            m = self.objects[p].matrix * m;
+            k = p;
+        }
+        m
+    }
+}
+
+/// Cameras and lights both look down their local -Z, as in Blender.
+pub enum NodeKind {
+    /// Vertical field of view in radians.
+    Camera { yfov: f64 },
+    /// A KHR_lights_punctual light: `kind` point, spot or directional; `intensity` in candela
+    /// (lux for directional); `cone` the spot's inner and outer half-angles in radians.
+    Light { kind: &'static str, color: [f64; 3], intensity: f64, cone: Option<(f64, f64)> },
+}
+
+/// Joints bending a mesh, as glTF skins hold them.
+pub struct Skin {
+    /// Joint objects (indices into `Doc::objects`) with their inverse bind matrices: world to
+    /// the joint's frame in the pose the vertices are given in.
+    pub joints: Vec<(usize, M4)>,
+    /// Per vertex: (index into `joints`, weight). The four largest are kept, scaled to sum to
+    /// 1; a vertex without any follows the first joint.
+    pub weights: Vec<Vec<(usize, f32)>>,
+}
+
+/// A shape key as a morph target.
+pub struct Morph {
+    pub name: String,
+    /// Each vertex's offset in the mesh's space when the key is fully on.
+    pub offsets: Vec<V3>,
+    /// How much of it is mixed in when nothing animates it.
+    pub weight: f64,
+}
+
+/// Motion sampled at every frame, `1 / fps` seconds apart from time 0.
+pub struct Anim {
+    pub fps: f64,
+    /// Parallel to `Doc::objects`: each frame's `matrix`, empty for objects that don't move.
+    pub objects: Vec<Vec<M4>>,
+    /// Parallel to `Doc::objects`: each frame's morph weights, empty when they don't change.
+    pub weights: Vec<Vec<Vec<f64>>>,
 }
 
 /// Scene (Z up) to Y-up file space: (x, y, z) → (x, z, -y).
@@ -42,10 +105,10 @@ const TO_Y_UP: M4 = M4::from_cols_array(&[1., 0., 0., 0., 0., 0., -1., 0., 0., 1
 /// Y-up file space back to the scene: (x, y, z) → (x, -z, y).
 const FROM_Y_UP: M4 = M4::from_cols_array(&[1., 0., 0., 0., 0., 0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1.]);
 
-/// The object's mesh with its transform, then `to_file`, applied (faces flip if it mirrors).
-fn baked(o: &Object, to_file: &M4) -> Mesh {
-    let mut m = o.mesh.clone();
-    m.transform(&(*to_file * o.matrix));
+/// Object `k`'s mesh in world space, then `to_file` (faces flip if it mirrors).
+fn baked(doc: &Doc, k: usize, to_file: &M4) -> Mesh {
+    let mut m = doc.objects[k].mesh.clone();
+    m.transform(&(*to_file * doc.world(k)));
     m
 }
 

@@ -6,6 +6,7 @@ use polyforge_mesh::{M4, Mesh, Sel, V3};
 mod cam;
 mod draw;
 mod font;
+mod light;
 mod raster;
 
 /// Largest image side `render` produces; bigger requests are clamped.
@@ -33,6 +34,39 @@ pub enum Shading {
     Xray,
     /// Surfaces coloured by normal direction (also shows flipped faces in red).
     Normals,
+    /// Blender's "Rendered" viewport: surfaces lit only by `Options::lights` and the world
+    /// colour, with cast shadows and no edges; the background shows the world colour.
+    Rendered,
+}
+
+/// Kind of a [`Light`], as in Blender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightKind {
+    /// Shines from `pos` in every direction.
+    Point,
+    /// Parallel light from infinitely far away, travelling along `dir`.
+    Sun,
+    /// A point light limited to a cone around `dir`.
+    Spot,
+}
+
+/// A scene light of [`Shading::Rendered`], in Blender's units (lights are points, so shadows
+/// are sharp, like a Blender light of radius 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub kind: LightKind,
+    /// World position (point, spot).
+    pub pos: V3,
+    /// Unit world direction the light travels (sun, spot).
+    pub dir: V3,
+    /// Linear RGB.
+    pub color: [f32; 3],
+    /// Watts for point and spot lights, W/m² (Blender's "strength") for a sun.
+    pub power: f32,
+    /// Spot: full cone angle in radians (Blender's spot_size).
+    pub spot_size: f32,
+    /// Spot: edge softness 0..1 (Blender's spot_blend).
+    pub spot_blend: f32,
 }
 
 /// Which element numbers to print on the image.
@@ -98,6 +132,11 @@ pub struct Options {
     /// Print element indices of selected elements (all elements when nothing is selected) of
     /// items that have `sel`.
     pub labels: Option<Labels>,
+    /// Scene lights of [`Shading::Rendered`].
+    pub lights: Vec<Light>,
+    /// Linear RGB of the uniform world light of [`Shading::Rendered`], which is also its
+    /// background (Blender's default world is 0.05 grey).
+    pub world: [f32; 3],
 }
 
 /// A rendered RGBA8 image.
@@ -111,22 +150,29 @@ pub struct Image {
 /// Draws the items into one image, the views tiled in a grid (one three-quarter view when
 /// `views` is empty). Sides are clamped to 1..=[`MAX_SIDE`].
 pub fn render(items: &[Item], opts: &Options) -> Image {
-    let (w, h) = (opts.width.clamp(1, MAX_SIDE), opts.height.clamp(1, MAX_SIDE));
     let default = [View::named("three_quarter").expect("built-in view")];
     let views: &[View] = if opts.views.is_empty() { &default } else { &opts.views };
-    let cols = (views.len() as f64).sqrt().ceil() as u32;
-    let rows = (views.len() as u32).div_ceil(cols);
+    render_tiles(&views.iter().map(|v| (items, v, &opts.lights[..])).collect::<Vec<_>>(), opts)
+}
+
+/// Like [`render`], but every tile draws its own items from its own view, lit by its own
+/// lights (an animation's frames side by side); `opts.views` and `opts.lights` are not used.
+pub fn render_tiles(tiles: &[(&[Item], &View, &[Light])], opts: &Options) -> Image {
+    let (w, h) = (opts.width.clamp(1, MAX_SIDE), opts.height.clamp(1, MAX_SIDE));
+    let cols = (tiles.len().max(1) as f64).sqrt().ceil() as u32;
+    let rows = (tiles.len().max(1) as u32).div_ceil(cols);
     let (tw, th) = (w / cols, h / rows);
     let bg = draw::BG.map(|c| (c * 255.0).round() as u8);
     let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [bg[0], bg[1], bg[2], 255]).collect();
     let frame = opts.frame.map(|(a, b)| (a.min(b), a.max(b))).filter(|(a, b)| a.is_finite() && b.is_finite());
-    let target = frame.or_else(|| draw::bounds(items)).unwrap_or((V3::splat(-1.0), V3::splat(1.0)));
+    let target = frame.or_else(|| tiles.first().and_then(|t| draw::bounds(t.0))).unwrap_or((V3::splat(-1.0), V3::splat(1.0)));
     let mut put = |x: u32, y: u32, c: [u8; 3]| {
         let o = ((y * w + x) * 4) as usize;
         rgba[o..o + 3].copy_from_slice(&c);
     };
-    for (i, view) in views.iter().enumerate().filter(|_| tw > 0 && th > 0) {
-        let tile = draw::tile(items, opts, view, target, tw as usize, th as usize);
+    for (i, (items, view, lights)) in tiles.iter().enumerate().filter(|_| tw > 0 && th > 0) {
+        let opts = Options { lights: lights.to_vec(), ..opts.clone() };
+        let tile = draw::tile(items, &opts, view, target, tw as usize, th as usize);
         let (ox, oy) = (i as u32 % cols * tw, i as u32 / cols * th);
         for (j, &c) in tile.iter().enumerate() {
             put(ox + j as u32 % tw, oy + j as u32 / tw, c);
@@ -160,6 +206,30 @@ pub fn encode_png(img: &Image) -> Vec<u8> {
     out
 }
 
+/// An animated PNG (APNG) that loops forever at `fps`; browsers and most viewers play it.
+/// Frames should share the first one's size (others are padded or cut to it).
+pub fn encode_apng(frames: &[Image], fps: f64) -> Vec<u8> {
+    let (w, h) = frames.first().map_or((1, 1), |f| (f.width.max(1), f.height.max(1)));
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    // Delays are a u16 fraction: whole frame rates are exact, others rounded to milliseconds.
+    let delay = if fps.fract() == 0.0 && (1.0..=65535.0).contains(&fps) { (1, fps as u16) } else { ((1000.0 / fps).round().clamp(1.0, 65535.0) as u16, 1000) };
+    // Fails only for zero frames (callers pass at least one) or a zero delay denominator.
+    enc.set_animated(frames.len().max(1) as u32, 0).expect("apng frame count");
+    enc.set_frame_delay(delay.0, delay.1).expect("apng delay");
+    let mut wr = enc.write_header().expect("png header");
+    for f in frames {
+        let mut data = f.rgba.clone();
+        data.resize(w as usize * h as usize * 4, 0);
+        wr.write_image_data(&data).expect("apng frame");
+    }
+    wr.finish().expect("png end");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,7 +237,17 @@ mod tests {
 
     fn opts(views: &[&str]) -> Options {
         let views = views.iter().map(|n| View::named(n).unwrap()).collect();
-        Options { width: 256, height: 256, shading: Shading::Solid, views, frame: None, grid: false, labels: None }
+        Options {
+            width: 256,
+            height: 256,
+            shading: Shading::Solid,
+            views,
+            frame: None,
+            grid: false,
+            labels: None,
+            lights: vec![],
+            world: [0.05; 3],
+        }
     }
 
     fn item(mesh: &Mesh) -> Item<'_> {
@@ -181,6 +261,11 @@ mod tests {
 
     fn bg() -> [u8; 3] {
         draw::BG.map(|c| (c * 255.0).round() as u8)
+    }
+
+    /// A sun straight down, for `Shading::Rendered`.
+    fn sun() -> Light {
+        Light { kind: LightKind::Sun, pos: V3::ZERO, dir: V3::NEG_Z, color: [1.0; 3], power: 3.0, spot_size: 0.0, spot_blend: 0.0 }
     }
 
     #[test]
@@ -216,13 +301,15 @@ mod tests {
         m.edges.push([0, 3]);
         let sel = Sel::from_faces(&m, [0, 1, 2]);
         let empty = Sel::default();
-        for shading in [Shading::Solid, Shading::Wireframe, Shading::Xray, Shading::Normals] {
+        for shading in [Shading::Solid, Shading::Wireframe, Shading::Xray, Shading::Normals, Shading::Rendered] {
+            // Rendered shows the world (0.05 grey by default) behind the surfaces.
+            let back = if shading == Shading::Rendered { [(draw::to_srgb(0.05) * 255.0 + 0.5) as u8; 3] } else { bg() };
             for labels in [None, Some(Labels::Verts), Some(Labels::Edges), Some(Labels::Faces)] {
                 for s in [&sel, &empty] {
                     let it = Item { sel: Some(s), ..item(&m) };
-                    let o = Options { shading, labels, grid: true, ..opts(&["three_quarter", "top"]) };
+                    let o = Options { shading, labels, grid: true, lights: vec![sun()], ..opts(&["three_quarter", "top"]) };
                     let img = render(&[it], &o);
-                    assert_ne!(px(&img, 64, 128), bg(), "{shading:?}");
+                    assert_ne!(px(&img, 64, 128), back, "{shading:?}");
                 }
             }
         }
@@ -232,13 +319,36 @@ mod tests {
     fn selection_is_orange_and_labels_are_light() {
         let cube = prim::cube(2.0);
         let sel = Sel::from_faces(&cube, [1]); // the top face
-        let it = Item { sel: Some(&sel), colors: vec![[0.5; 4]], ..item(&cube) };
-        let img = render(&[it], &Options { labels: Some(Labels::Faces), ..opts(&["top"]) });
-        let orange = |c: [u8; 3]| c[0] > 150 && c[0] as i32 - c[2] as i32 > 80;
-        assert!(orange(px(&img, 100, 100)), "selected top face tinted: {:?}", px(&img, 100, 100));
-        // The label "1" of the top face sits at the centre.
-        let near: Vec<[u8; 3]> = (120..136).flat_map(|y| (120..136).map(move |x| (x, y))).map(|(x, y)| px(&img, x, y)).collect();
-        assert!(near.contains(&[245; 3]) && near.contains(&[0; 3]), "label drawn with an outline");
+        for shading in [Shading::Solid, Shading::Rendered] {
+            let it = Item { sel: Some(&sel), colors: vec![[0.5; 4]], ..item(&cube) };
+            let img = render(&[it], &Options { shading, labels: Some(Labels::Faces), lights: vec![sun()], ..opts(&["top"]) });
+            let orange = |c: [u8; 3]| c[0] > 150 && c[0] as i32 - c[2] as i32 > 80;
+            assert!(orange(px(&img, 100, 100)), "{shading:?}: selected top face tinted: {:?}", px(&img, 100, 100));
+            // The label "1" of the top face sits at the centre.
+            let near: Vec<[u8; 3]> = (120..136).flat_map(|y| (120..136).map(move |x| (x, y))).map(|(x, y)| px(&img, x, y)).collect();
+            assert!(near.contains(&[245; 3]) && near.contains(&[0; 3]), "{shading:?}: label drawn with an outline");
+        }
+    }
+
+    #[test]
+    fn a_ground_plane_shows_no_seam_along_its_diagonal() {
+        // Its two triangles share a diagonal that passes through sample centres, far from the
+        // corners: each such sample must go to exactly one of them.
+        let ground = prim::plane(10.0);
+        let v = View { name: String::new(), ..View::named("top").unwrap() };
+        for shading in [Shading::Solid, Shading::Rendered] {
+            let o = Options {
+                shading,
+                views: vec![v.clone()],
+                frame: Some((V3::new(-2.5, -2.5, 0.0), V3::new(2.5, 2.5, 1.5))),
+                width: 512,
+                height: 512,
+                ..opts(&[])
+            };
+            let img = render(&[item(&ground)], &o);
+            let seam = img.rgba.chunks(4).filter(|p| *p != &img.rgba[..4]).count();
+            assert_eq!(seam, 0, "{shading:?}");
+        }
     }
 
     #[test]
@@ -308,12 +418,34 @@ mod tests {
         m.faces.push(polyforge_mesh::Face::new(vec![0, 1, 3]));
         m.edges.push([2, 7]);
         let sel = Sel { verts: vec![0, 99], edges: vec![[0, 99]], faces: vec![0, 99] };
-        for shading in [Shading::Solid, Shading::Xray] {
+        let nan = V3::splat(f64::NAN);
+        let lights = vec![
+            sun(),
+            Light { kind: LightKind::Point, pos: V3::new(1.0, -2.0, 3.0), dir: V3::ZERO, ..sun() },
+            Light { kind: LightKind::Spot, pos: V3::X, dir: V3::X, spot_size: 9.0, spot_blend: 2.0, ..sun() },
+            Light { kind: LightKind::Spot, pos: nan, dir: nan, power: f32::INFINITY, spot_size: f32::NAN, spot_blend: -1.0, ..sun() },
+            Light { kind: LightKind::Sun, dir: V3::ZERO, color: [-1.0, f32::NAN, 0.0], ..sun() },
+        ];
+        for shading in [Shading::Solid, Shading::Xray, Shading::Rendered] {
             let it = Item { sel: Some(&sel), colors: vec![], ..item(&m) };
-            render(&[it], &Options { shading, grid: true, labels: Some(Labels::Edges), width: 0, height: 9, ..opts(&["front", "top"]) });
+            render(
+                &[it],
+                &Options {
+                    shading,
+                    grid: true,
+                    labels: Some(Labels::Edges),
+                    width: 0,
+                    height: 9,
+                    lights: lights.clone(),
+                    ..opts(&["front", "top"])
+                },
+            );
         }
+        render(&[], &Options { shading: Shading::Rendered, lights: lights.clone(), ..opts(&[]) });
         let singular = Item { matrix: M4::ZERO, ..item(&m) };
         render(&[singular], &opts(&["front"]));
+        let singular = Item { matrix: M4::ZERO, ..item(&m) };
+        render(&[singular], &Options { shading: Shading::Rendered, lights, ..opts(&["front"]) });
     }
 
     #[test]

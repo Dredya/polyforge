@@ -9,8 +9,8 @@ use crate::{Doc, Object, Result, baked, clean_ring};
 /// Binary STL of every object, transforms baked in.
 pub fn write_stl(doc: &Doc) -> Vec<u8> {
     let mut tris: Vec<[V3; 3]> = vec![];
-    for o in &doc.objects {
-        let m = baked(o, &M4::IDENTITY);
+    for k in 0..doc.objects.len() {
+        let m = baked(doc, k, &M4::IDENTITY);
         tris.extend(m.triangles().into_iter().map(|(t, _)| t.map(|v| m.verts[v])));
     }
     // The header must not start with "solid", or readers take the file for ASCII.
@@ -36,7 +36,7 @@ pub fn read_stl(bytes: &[u8]) -> Result<Doc> {
             let corner = |c: usize| V3::new(f(12 + 12 * c), f(16 + 12 * c), f(20 + 12 * c));
             w.face(&[corner(0), corner(1), corner(2)]).map_err(|e| format!("STL triangle {i}: {e}"))?;
         }
-        return Ok(Doc { objects: vec![w.finish()], materials: vec![] });
+        return Ok(Doc { objects: vec![w.finish()], materials: vec![], ..Default::default() });
     }
     match std::str::from_utf8(bytes) {
         Ok(text) if text.trim_start().starts_with("solid") => read_ascii(text),
@@ -111,7 +111,7 @@ impl Welder {
     }
 
     fn finish(self) -> Object {
-        Object { name: self.name, mesh: self.mesh, matrix: M4::IDENTITY, materials: vec![] }
+        Object { name: self.name, mesh: self.mesh, matrix: M4::IDENTITY, materials: vec![], ..Default::default() }
     }
 }
 
@@ -121,8 +121,8 @@ mod tests {
     use polyforge_mesh::prim;
 
     fn cube_doc() -> Doc {
-        let o = Object { name: "c".into(), mesh: prim::cube(2.0), matrix: M4::from_translation(V3::new(0., 0., 1.)), materials: vec![] };
-        Doc { objects: vec![o], materials: vec![] }
+        let o = Object { name: "c".into(), mesh: prim::cube(2.0), matrix: M4::from_translation(V3::new(0., 0., 1.)), materials: vec![], ..Default::default() };
+        Doc { objects: vec![o], materials: vec![], ..Default::default() }
     }
 
     #[test]

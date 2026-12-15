@@ -44,12 +44,26 @@ pub(crate) struct Frame {
     pub depth: Vec<f32>,
     /// Strongest line per sample (RGB + coverage).
     ink: Vec<[u8; 4]>,
+    /// Per sample, the `face` of the opaque triangle drawn there; empty unless a caller
+    /// fills it (`Shading::Rendered` looks surfaces up by it).
+    pub ids: Vec<u32>,
+    pub face: u32,
 }
 
 impl Frame {
     /// A cleared frame; `persp` and `focal` give the camera's depth keys and sample size.
     pub fn new(w: usize, h: usize, persp: bool, focal: f64, bg: [f32; 3]) -> Frame {
-        Frame { w, h, persp, focal: focal as f32, color: vec![bg; w * h], depth: vec![f32::INFINITY; w * h], ink: vec![[0; 4]; w * h] }
+        Frame {
+            w,
+            h,
+            persp,
+            focal: focal as f32,
+            color: vec![bg; w * h],
+            depth: vec![f32::INFINITY; w * h],
+            ink: vec![[0; 4]; w * h],
+            ids: vec![],
+            face: 0,
+        }
     }
 
     /// View distance of the nearest surface at a sample (infinite when empty or outside).
@@ -69,8 +83,14 @@ impl Frame {
     /// blended over whatever is there (X-ray) and only records the nearest depth.
     pub fn tri(&mut self, v: [Sv; 3], alpha: f32) {
         let [a, mut b, mut c] = v;
-        let edge = |p: &Sv, q: &Sv, x: f32, y: f32| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
-        let mut area = edge(&a, &b, c.x, c.y);
+        // Measured from the same end of an edge whichever way it runs, so two triangles sharing
+        // it get exactly opposite values (in f32 too) and the top-left rule leaves no crack.
+        let edge = |p: &Sv, q: &Sv| {
+            let (o, e, s) = if (p.y, p.x) <= (q.y, q.x) { (*p, *q, 1.0) } else { (*q, *p, -1.0) };
+            let (dx, dy) = (e.x - o.x, e.y - o.y);
+            move |x: f32, y: f32| s * (dx * (y - o.y) - dy * (x - o.x))
+        };
+        let mut area = edge(&a, &b)(c.x, c.y);
         if area.is_nan() || area.abs() <= 1e-6 {
             return; // degenerate
         }
@@ -88,11 +108,12 @@ impl Frame {
         let tl = [top_left(&b, &c), top_left(&c, &a), top_left(&a, &b)];
         let inside = |w: f32, tl: bool| w > 0.0 || (w == 0.0 && tl);
         let flat = a.c == b.c && b.c == c.c;
+        let (e0, e1, e2) = (edge(&b, &c), edge(&c, &a), edge(&a, &b));
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
-                let (w0, w1, w2) = (edge(&b, &c, px, py), edge(&c, &a, px, py), edge(&a, &b, px, py));
+                let (w0, w1, w2) = (e0(px, py), e1(px, py), e2(px, py));
                 if !(inside(w0, tl[0]) && inside(w1, tl[1]) && inside(w2, tl[2])) {
                     continue;
                 }
@@ -104,6 +125,9 @@ impl Frame {
                     if k < self.depth[i] {
                         self.depth[i] = k;
                         self.color[i] = col;
+                        if let Some(id) = self.ids.get_mut(i) {
+                            *id = self.face;
+                        }
                     }
                 } else {
                     self.depth[i] = self.depth[i].min(k);

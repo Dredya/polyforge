@@ -62,6 +62,7 @@ Unwrap after the shape is final; later edits stretch the UVs.
 
 ## Checking
 
-`look` in solid shading shows base colours (lit by a fixed studio light), not metal reflections
-or roughness; those appear in the engine or renderer you export to. Use distinct base colours
+`look` in solid shading shows base colours (lit by a fixed studio light), and
+`shading: "rendered"` lights them with the scene's lights. Neither shows metal reflections or
+roughness; those appear in the engine or renderer you export to. Use distinct base colours
 to check which faces got which material, then set the final values.

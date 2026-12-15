@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, HashMap};
 use polyforge_mesh::{Face, M4, Material, Mesh, Quat, V2, V3, geom};
 use serde_json::{Value, json};
 
-use crate::{Doc, FROM_Y_UP, Object, Result, TO_Y_UP, clean_ring, slot_material};
+use crate::{Doc, FROM_Y_UP, NodeKind, Object, Result, Skin, TO_Y_UP, clean_ring, slot_material};
 
 const ARRAY_BUFFER: usize = 34962;
 const ELEMENT_ARRAY_BUFFER: usize = 34963;
+const UNSIGNED_SHORT: usize = 5123;
 const UNSIGNED_INT: usize = 5125;
 const FLOAT: usize = 5126;
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
+const LIGHTS: &str = "KHR_lights_punctual";
 
 /// The binary chunk with the buffer views and accessors that describe it.
 #[derive(Default)]
@@ -23,24 +25,99 @@ struct Bin {
 
 impl Bin {
     /// Appends `bytes` as a buffer view with one accessor over it; returns the accessor.
-    fn push(&mut self, bytes: Vec<u8>, target: usize, mut acc: Value) -> usize {
+    /// Vertex data and indices name their `target`; animation data has none.
+    fn push(&mut self, bytes: Vec<u8>, target: Option<usize>, mut acc: Value) -> usize {
         self.data.resize(self.data.len().next_multiple_of(4), 0);
-        self.views.push(json!({"buffer": 0, "byteOffset": self.data.len(), "byteLength": bytes.len(), "target": target}));
+        let mut view = json!({"buffer": 0, "byteOffset": self.data.len(), "byteLength": bytes.len()});
+        if let Some(t) = target {
+            view["target"] = json!(t);
+        }
+        self.views.push(view);
         self.data.extend(bytes);
         acc["bufferView"] = json!(self.views.len() - 1);
         self.accessors.push(acc);
         self.accessors.len() - 1
     }
 
-    fn floats<const N: usize>(&mut self, vals: &[[f32; N]], ty: &str, bounds: bool) -> usize {
+    fn floats<const N: usize>(&mut self, vals: &[[f32; N]], ty: &str, bounds: bool, target: Option<usize>) -> usize {
         let mut acc = json!({"componentType": FLOAT, "count": vals.len(), "type": ty});
         if bounds {
             let lo: [f32; N] = std::array::from_fn(|i| vals.iter().map(|v| v[i]).fold(f32::INFINITY, f32::min));
             let hi: [f32; N] = std::array::from_fn(|i| vals.iter().map(|v| v[i]).fold(f32::NEG_INFINITY, f32::max));
             (acc["min"], acc["max"]) = (json!(lo.to_vec()), json!(hi.to_vec()));
         }
-        self.push(vals.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(), ARRAY_BUFFER, acc)
+        self.push(vals.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(), target, acc)
     }
+}
+
+/// The animation being built: one sampler per moving node and property, all sharing the
+/// frame times.
+#[derive(Default)]
+struct Motion {
+    times: Option<usize>,
+    channels: Vec<Value>,
+    samplers: Vec<Value>,
+}
+
+impl Motion {
+    /// Animates `node`'s `path` with the accessor `output`, holding one value set per frame.
+    fn channel(&mut self, node: usize, path: &str, frames: usize, output: usize, fps: f64, bin: &mut Bin) {
+        let input = *self.times.get_or_insert_with(|| {
+            let times: Vec<[f32; 1]> = (0..frames).map(|k| [(k as f64 / fps) as f32]).collect();
+            bin.floats(&times, "SCALAR", true, None)
+        });
+        self.samplers.push(json!({"input": input, "output": output, "interpolation": "LINEAR"}));
+        self.channels.push(json!({"sampler": self.samplers.len() - 1, "target": {"node": node, "path": path}}));
+    }
+}
+
+/// Sets node `index`'s transform: its matrix, or, when it moves (`frames` in file space), TRS
+/// with a sampled channel per property (glTF animates TRS only).
+fn place(node: &mut Value, index: usize, matrix: M4, frames: &[M4], fps: f64, bin: &mut Bin, motion: &mut Motion) {
+    if frames.is_empty() {
+        if matrix != M4::IDENTITY {
+            node["matrix"] = json!(matrix.to_cols_array());
+        }
+        return;
+    }
+    // shortcut: TRS can't hold shear (a rotated child of a non-uniformly scaled parent), which
+    // a moving node then loses; apply_transform on the parent first, or bake to a mesh if it matters.
+    // A zero scale (a pop-in starting from nothing) leaves no rotation to read: hold a real one.
+    let held = frames.iter().map(|m| m.to_scale_rotation_translation().1).find(|r| r.is_finite()).unwrap_or(Quat::IDENTITY);
+    let (s, r, t) = matrix.to_scale_rotation_translation();
+    let r = if r.is_finite() { r } else { held };
+    (node["translation"], node["rotation"], node["scale"]) = (json!(t.to_array()), json!(r.to_array()), json!(s.to_array()));
+    let mut prev = held;
+    let trs: Vec<(V3, Quat, V3)> = frames
+        .iter()
+        .map(|m| {
+            let (s, mut r, t) = m.to_scale_rotation_translation();
+            if !r.is_finite() {
+                r = prev;
+            }
+            // q and -q are the same turn; keep neighbours on one side so players don't spin the long way
+            if r.dot(prev) < 0.0 {
+                r = -r;
+            }
+            prev = r;
+            (t, r, s)
+        })
+        .collect();
+    let outputs = [
+        ("translation", bin.floats(&trs.iter().map(|p| p.0.to_array().map(|x| x as f32)).collect::<Vec<_>>(), "VEC3", false, None)),
+        ("rotation", bin.floats(&trs.iter().map(|p| p.1.to_array().map(|x| x as f32)).collect::<Vec<_>>(), "VEC4", false, None)),
+        ("scale", bin.floats(&trs.iter().map(|p| p.2.to_array().map(|x| x as f32)).collect::<Vec<_>>(), "VEC3", false, None)),
+    ];
+    for (path, output) in outputs {
+        motion.channel(index, path, frames.len(), output, fps, bin);
+    }
+}
+
+/// What glTF stores per corner but the mesh holds per vertex: skin joints and weights, and
+/// each morph target's offsets (in file space).
+struct PerVertex {
+    skin: Vec<([u16; 4], [f32; 4])>,
+    offsets: Vec<Vec<[f32; 3]>>,
 }
 
 /// One glTF primitive being built: corners deduplicated by (vertex, normal, uv).
@@ -49,20 +126,49 @@ struct Prim {
     pos: Vec<[f32; 3]>,
     nor: Vec<[f32; 3]>,
     uv: Vec<[f32; 2]>,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+    targets: Vec<Vec<[f32; 3]>>,
     indices: Vec<u32>,
     ids: HashMap<(usize, [u64; 3], [u64; 2]), u32>,
 }
 
 impl Prim {
-    fn corner(&mut self, v: usize, p: V3, n: V3, uv: V2) -> u32 {
+    fn corner(&mut self, v: usize, p: V3, n: V3, uv: V2, per: &PerVertex) -> u32 {
         let key = (v, n.to_array().map(f64::to_bits), uv.to_array().map(f64::to_bits));
         *self.ids.entry(key).or_insert_with(|| {
             self.pos.push(TO_Y_UP.transform_point3(p).to_array().map(|c| c as f32));
             self.nor.push(TO_Y_UP.transform_vector3(n).to_array().map(|c| c as f32));
             self.uv.push([uv.x as f32, (1.0 - uv.y) as f32]);
+            if !per.skin.is_empty() {
+                let (j, w) = per.skin.get(v).copied().unwrap_or(([0; 4], [1.0, 0.0, 0.0, 0.0]));
+                self.joints.push(j);
+                self.weights.push(w);
+            }
+            self.targets.resize(per.offsets.len(), vec![]);
+            for (t, off) in self.targets.iter_mut().zip(&per.offsets) {
+                t.push(off.get(v).copied().unwrap_or([0.0; 3]));
+            }
             self.pos.len() as u32 - 1
         })
     }
+}
+
+/// A vertex's four strongest joints below `joints`, weights scaled to sum to 1; the first
+/// joint alone when it has none.
+fn strongest(w: &[(usize, f32)], joints: usize) -> ([u16; 4], [f32; 4]) {
+    let mut w: Vec<(usize, f32)> = w.iter().copied().filter(|&(j, x)| j < joints && x > 0.0 && x.is_finite()).collect();
+    w.sort_by(|a, b| b.1.total_cmp(&a.1));
+    w.truncate(4);
+    let total: f32 = w.iter().map(|e| e.1).sum();
+    let (mut j, mut x) = ([0u16; 4], [1.0, 0.0, 0.0, 0.0]);
+    if total > 0.0 {
+        x[0] = 0.0;
+        for (k, &(i, wt)) in w.iter().enumerate() {
+            (j[k], x[k]) = (i as u16, wt / total);
+        }
+    }
+    (j, x)
 }
 
 fn material_json(m: &Material) -> Value {
@@ -87,75 +193,162 @@ fn material_json(m: &Material) -> Value {
     v
 }
 
-/// glTF 2.0 binary with PBR materials, one node per object.
+/// Object `o`'s mesh: one primitive per material slot, with its skin attributes and morph
+/// targets; None when it has no faces.
+fn mesh_json(doc: &Doc, o: &Object, skin: Option<&Skin>, bin: &mut Bin, materials: &mut Vec<Value>, default: &mut Option<usize>) -> Option<Value> {
+    let m = &o.mesh;
+    let per = PerVertex {
+        skin: skin.map_or(vec![], |s| s.weights.iter().map(|w| strongest(w, s.joints.len())).collect()),
+        offsets: o.morphs.iter().map(|k| k.offsets.iter().map(|d| TO_Y_UP.transform_vector3(*d).to_array().map(|c| c as f32)).collect()).collect(),
+    };
+    let face_n: Vec<V3> = (0..m.faces.len()).map(|f| m.face_normal(f)).collect();
+    // hard edges (flat faces, sharp marks) split the normals, as Blender exports them
+    let corner_n = m.corner_normals();
+    let uvs = m.has_uvs();
+    let mut prims: BTreeMap<usize, Prim> = BTreeMap::new();
+    for (fi, f) in m.faces.iter().enumerate().filter(|(fi, f)| f.len() >= 3 && face_n[*fi] != V3::ZERO) {
+        let prim = prims.entry(f.mat).or_default();
+        let ids: Vec<u32> = (0..f.len())
+            .map(|c| {
+                let v = f.verts[c];
+                prim.corner(v, m.verts[v], corner_n[fi][c], if uvs { f.uv[c] } else { V2::ZERO }, &per)
+            })
+            .collect();
+        let tris = geom::triangulate(&f.verts.iter().map(|&v| m.verts[v]).collect::<Vec<_>>());
+        prim.indices.extend(tris.iter().flat_map(|t| t.map(|i| ids[i])));
+    }
+    // shortcut: wire edges are not written (they'd need a LINES primitive); add one when
+    // agents export wire-only meshes.
+    if prims.is_empty() {
+        return None;
+    }
+    let primitives: Vec<Value> = prims
+        .into_iter()
+        .map(|(slot, p)| {
+            let material = slot_material(doc, o, slot).unwrap_or_else(|| {
+                *default.get_or_insert_with(|| {
+                    materials.push(material_json(&Material { name: "Default".into(), ..Default::default() }));
+                    materials.len() - 1
+                })
+            });
+            let vb = Some(ARRAY_BUFFER);
+            let mut attributes = json!({"POSITION": bin.floats(&p.pos, "VEC3", true, vb), "NORMAL": bin.floats(&p.nor, "VEC3", false, vb)});
+            if uvs {
+                attributes["TEXCOORD_0"] = json!(bin.floats(&p.uv, "VEC2", false, vb));
+            }
+            if !p.joints.is_empty() {
+                let acc = json!({"componentType": UNSIGNED_SHORT, "count": p.joints.len(), "type": "VEC4"});
+                attributes["JOINTS_0"] = json!(bin.push(p.joints.iter().flatten().flat_map(|j| j.to_le_bytes()).collect(), vb, acc));
+                attributes["WEIGHTS_0"] = json!(bin.floats(&p.weights, "VEC4", false, vb));
+            }
+            let idx = json!({"componentType": UNSIGNED_INT, "count": p.indices.len(), "type": "SCALAR"});
+            let indices = bin.push(p.indices.iter().flat_map(|i| i.to_le_bytes()).collect(), Some(ELEMENT_ARRAY_BUFFER), idx);
+            let mut prim = json!({"attributes": attributes, "indices": indices, "material": material});
+            if !p.targets.is_empty() {
+                prim["targets"] = p.targets.iter().map(|t| json!({"POSITION": bin.floats(t, "VEC3", true, vb)})).collect();
+            }
+            prim
+        })
+        .collect();
+    let mut mesh = json!({"name": o.name, "primitives": primitives});
+    if !o.morphs.is_empty() {
+        mesh["weights"] = json!(o.morphs.iter().map(|k| k.weight).collect::<Vec<_>>());
+        mesh["extras"] = json!({"targetNames": o.morphs.iter().map(|k| &k.name).collect::<Vec<_>>()});
+    }
+    Some(mesh)
+}
+
+/// glTF 2.0 binary: the objects' tree with PBR materials, cameras, lights, skins, morph
+/// targets and animation.
 pub fn write_glb(doc: &Doc) -> Vec<u8> {
     let mut bin = Bin::default();
+    let mut motion = Motion::default();
+    let anim = doc.anim.as_ref();
+    let fps = anim.map_or(24.0, |a| a.fps);
     let mut materials: Vec<Value> = doc.materials.iter().map(material_json).collect();
     let mut default = None;
-    let (mut nodes, mut meshes) = (vec![], vec![]);
-    for o in &doc.objects {
-        let m = &o.mesh;
-        let face_n: Vec<V3> = (0..m.faces.len()).map(|f| m.face_normal(f)).collect();
-        // hard edges (flat faces, sharp marks) split the normals, as Blender exports them
-        let corner_n = m.corner_normals();
-        let uvs = m.has_uvs();
-        let mut prims: BTreeMap<usize, Prim> = BTreeMap::new();
-        for (fi, f) in m.faces.iter().enumerate().filter(|(fi, f)| f.len() >= 3 && face_n[*fi] != V3::ZERO) {
-            let prim = prims.entry(f.mat).or_default();
-            let ids: Vec<u32> = (0..f.len())
-                .map(|c| {
-                    let v = f.verts[c];
-                    prim.corner(v, m.verts[v], corner_n[fi][c], if uvs { f.uv[c] } else { V2::ZERO })
-                })
-                .collect();
-            let tris = geom::triangulate(&f.verts.iter().map(|&v| m.verts[v]).collect::<Vec<_>>());
-            prim.indices.extend(tris.iter().flat_map(|t| t.map(|i| ids[i])));
-        }
-        // shortcut: wire edges are not written (they'd need a LINES primitive); add one when
-        // agents export wire-only meshes.
+    let n = doc.objects.len();
+    // A parent must come first, which also rules out loops.
+    let parent = |k: usize| doc.objects[k].parent.filter(|&p| p < k);
+    // Cameras and lights look down -Z in both conventions, so only their surroundings turn Y up.
+    let looks = |k: usize| doc.objects[k].kind.is_some();
+    let to_file = |k: usize, m: M4| {
+        let f = TO_Y_UP * m * FROM_Y_UP;
+        let f = if looks(k) { f * TO_Y_UP } else { f };
+        if parent(k).is_some_and(looks) { FROM_Y_UP * f } else { f }
+    };
+    let (mut nodes, mut meshes, mut skins, mut cameras, mut lights) = (vec![], vec![], vec![], vec![], vec![]);
+    for (k, o) in doc.objects.iter().enumerate() {
         let mut node = json!({"name": o.name});
-        let matrix = TO_Y_UP * o.matrix * FROM_Y_UP;
-        if matrix != M4::IDENTITY {
-            node["matrix"] = json!(matrix.to_cols_array());
+        let frames: Vec<M4> = anim.and_then(|a| a.objects.get(k)).map_or(vec![], |f| f.iter().map(|&m| to_file(k, m)).collect());
+        place(&mut node, k, to_file(k, o.matrix), &frames, fps, &mut bin, &mut motion);
+        let children: Vec<usize> = (k + 1..n).filter(|&c| parent(c) == Some(k)).collect();
+        if !children.is_empty() {
+            node["children"] = json!(children);
         }
-        if !prims.is_empty() {
-            let primitives: Vec<Value> = prims
-                .into_iter()
-                .map(|(slot, p)| {
-                    let material = slot_material(doc, o, slot).unwrap_or_else(|| {
-                        *default.get_or_insert_with(|| {
-                            materials.push(material_json(&Material { name: "Default".into(), ..Default::default() }));
-                            materials.len() - 1
-                        })
-                    });
-                    let mut attributes = json!({"POSITION": bin.floats(&p.pos, "VEC3", true), "NORMAL": bin.floats(&p.nor, "VEC3", false)});
-                    if uvs {
-                        attributes["TEXCOORD_0"] = json!(bin.floats(&p.uv, "VEC2", false));
-                    }
-                    let idx = json!({"componentType": UNSIGNED_INT, "count": p.indices.len(), "type": "SCALAR"});
-                    let indices = bin.push(p.indices.iter().flat_map(|i| i.to_le_bytes()).collect(), ELEMENT_ARRAY_BUFFER, idx);
-                    json!({"attributes": attributes, "indices": indices, "material": material})
-                })
-                .collect();
+        let skin = o.skin.as_ref().filter(|s| !s.joints.is_empty() && s.joints.iter().all(|j| j.0 < n));
+        if let Some(mesh) = mesh_json(doc, o, skin, &mut bin, &mut materials, &mut default) {
             node["mesh"] = json!(meshes.len());
-            meshes.push(json!({"name": o.name, "primitives": primitives}));
+            meshes.push(mesh);
+            if let Some(s) = skin {
+                // joints are plain nodes, so their bind frames turn Y up on both sides
+                let ibm: Vec<[f32; 16]> = s.joints.iter().map(|j| (TO_Y_UP * j.1 * FROM_Y_UP).to_cols_array().map(|x| x as f32)).collect();
+                node["skin"] = json!(skins.len());
+                let joints: Vec<usize> = s.joints.iter().map(|j| j.0).collect();
+                skins.push(json!({"name": o.name, "inverseBindMatrices": bin.floats(&ibm, "MAT4", false, None), "joints": joints}));
+            }
+            if let Some(ws) = anim.and_then(|a| a.weights.get(k)).filter(|w| !w.is_empty() && !o.morphs.is_empty()) {
+                let out: Vec<[f32; 1]> = ws.iter().flat_map(|f| (0..o.morphs.len()).map(|t| [f.get(t).copied().unwrap_or(0.0) as f32])).collect();
+                let output = bin.floats(&out, "SCALAR", false, None);
+                motion.channel(k, "weights", ws.len(), output, fps, &mut bin);
+            }
+        }
+        match &o.kind {
+            Some(NodeKind::Camera { yfov }) => {
+                node["camera"] = json!(cameras.len());
+                cameras.push(json!({"name": o.name, "type": "perspective", "perspective": {"yfov": yfov, "znear": 0.1, "zfar": 1000.0}}));
+            }
+            Some(NodeKind::Light { kind, color, intensity, cone }) => {
+                node["extensions"] = json!({LIGHTS: {"light": lights.len()}});
+                let mut l = json!({"name": o.name, "type": kind, "color": color, "intensity": intensity});
+                if let Some((inner, outer)) = cone {
+                    l["spot"] = json!({"innerConeAngle": inner, "outerConeAngle": outer});
+                }
+                lights.push(l);
+            }
+            None => {}
         }
         nodes.push(node);
     }
     let mut root = json!({"asset": {"version": "2.0", "generator": "polyforge"}, "scene": 0, "scenes": [{}]});
     // glTF arrays may not be empty, so absent parts are left out.
     if !nodes.is_empty() {
-        root["scenes"][0]["nodes"] = json!((0..nodes.len()).collect::<Vec<_>>());
+        root["scenes"][0]["nodes"] = json!((0..n).filter(|&k| parent(k).is_none()).collect::<Vec<_>>());
         root["nodes"] = json!(nodes);
     }
-    if !meshes.is_empty() {
-        root["meshes"] = json!(meshes);
+    for (key, list) in [("meshes", meshes), ("skins", skins), ("cameras", cameras)] {
+        if !list.is_empty() {
+            root[key] = json!(list);
+        }
+    }
+    if !bin.accessors.is_empty() {
         root["accessors"] = json!(bin.accessors);
         root["bufferViews"] = json!(bin.views);
         root["buffers"] = json!([{"byteLength": bin.data.len()}]);
     }
+    if !motion.channels.is_empty() {
+        root["animations"] = json!([{"name": "Animation", "channels": motion.channels, "samplers": motion.samplers}]);
+    }
+    let mut used = vec![];
     if materials.iter().any(|m| m.get("extensions").is_some()) {
-        root["extensionsUsed"] = json!([EMISSIVE_STRENGTH]);
+        used.push(EMISSIVE_STRENGTH);
+    }
+    if !lights.is_empty() {
+        root["extensions"] = json!({LIGHTS: {"lights": lights}});
+        used.push(LIGHTS);
+    }
+    if !used.is_empty() {
+        root["extensionsUsed"] = json!(used);
     }
     if !materials.is_empty() {
         root["materials"] = json!(materials);
@@ -375,7 +568,7 @@ impl Gltf<'_> {
         }
         let missing = slots.len();
         m.faces.iter_mut().filter(|f| f.mat == usize::MAX).for_each(|f| f.mat = missing);
-        Ok(Object { name: name.into(), mesh: m, matrix: FROM_Y_UP * matrix * TO_Y_UP, materials: slots })
+        Ok(Object { name: name.into(), mesh: m, matrix: FROM_Y_UP * matrix * TO_Y_UP, materials: slots, ..Default::default() })
     }
 }
 
@@ -409,7 +602,7 @@ pub fn read_gltf(bytes: &[u8]) -> Result<Doc> {
         });
     }
     let g = Gltf { root, buffers };
-    let mut doc = Doc { objects: vec![], materials: g.root["materials"].as_array().into_iter().flatten().map(|m| g.material(m)).collect() };
+    let mut doc = Doc { materials: g.root["materials"].as_array().into_iter().flatten().map(|m| g.material(m)).collect(), ..Default::default() };
     let nodes = g.root["nodes"].as_array().map_or(&[][..], |a| a);
     let scene = &g.root["scenes"][index(&g.root["scene"]).unwrap_or(0)];
     let roots: Vec<usize> = match scene["nodes"].as_array() {
@@ -464,11 +657,12 @@ mod tests {
         let rot = M4::from_rotation_translation(Quat::from_rotation_z(0.5), V3::new(1.0, 2.0, 3.0));
         Doc {
             objects: vec![
-                Object { name: "Cube".into(), mesh: cube, matrix: rot, materials: vec![0, 1] },
-                Object { name: "Ball".into(), mesh: sphere, matrix: M4::from_scale(V3::splat(2.0)), materials: vec![1] },
-                Object { name: "Empty".into(), mesh: Mesh::new(), matrix: M4::IDENTITY, materials: vec![] },
+                Object { name: "Cube".into(), mesh: cube, matrix: rot, materials: vec![0, 1], ..Default::default() },
+                Object { name: "Ball".into(), mesh: sphere, matrix: M4::from_scale(V3::splat(2.0)), materials: vec![1], ..Default::default() },
+                Object { name: "Empty".into(), ..Default::default() },
             ],
             materials: vec![Material::default(), glow],
+            ..Default::default()
         }
     }
 
@@ -496,6 +690,103 @@ mod tests {
         assert!(b.mesh.faces.iter().all(|f| f.smooth && f.uv.iter().all(|uv| uv.abs_diff_eq(V2::new(0.25, 0.75), 1e-6))));
         assert_eq!(b.mesh.verts.len(), 26, "uv sphere welded at the poles' split corners too");
         b.mesh.validate().unwrap();
+    }
+
+    #[test]
+    fn writes_animation_cameras_and_lights() {
+        let mut d = doc();
+        let mut slide: Vec<M4> = (0..5).map(|k| M4::from_translation(V3::new(k as f64, 0.0, 0.0))).collect();
+        slide[0] = M4::from_scale(V3::ZERO); // pops in from nothing
+        let cam = M4::from_translation(V3::new(0.0, -6.0, 2.0)) * M4::from_rotation_x(80f64.to_radians());
+        let spot = NodeKind::Light { kind: "spot", color: [1.0; 3], intensity: 10.0, cone: Some((0.3, 0.4)) };
+        d.objects.push(Object { name: "Cam".into(), matrix: cam, kind: Some(NodeKind::Camera { yfov: 0.7 }), ..Default::default() });
+        d.objects.push(Object { name: "Spot".into(), kind: Some(spot), ..Default::default() });
+        d.anim = Some(crate::Anim { fps: 24.0, objects: vec![slide.clone(), vec![], vec![], slide], weights: vec![] });
+        let bytes = write_glb(&d);
+        let (json, _) = parse_glb(&bytes).unwrap();
+        let j: Value = serde_json::from_slice(json).unwrap();
+        let a = &j["animations"][0];
+        assert_eq!(a["channels"].as_array().unwrap().len(), 6, "translation, rotation and scale of the cube and the camera");
+        assert_eq!(a["channels"][3]["target"], json!({"node": 3, "path": "translation"}));
+        let times = &j["accessors"][a["samplers"][0]["input"].as_u64().unwrap() as usize];
+        assert_eq!((times["count"].as_u64(), times["max"][0].as_f64()), (Some(5), Some((4.0f32 / 24.0) as f64)));
+        assert!(j["bufferViews"][times["bufferView"].as_u64().unwrap() as usize].get("target").is_none(), "animation data has no target");
+        assert!(j["nodes"][0].get("matrix").is_none() && j["nodes"][0]["translation"].is_array(), "moving nodes use TRS");
+        assert_eq!(j["nodes"][3]["camera"], 0);
+        // Blender's camera at rotation 80° about X faces 10° below the horizon in glTF: no extra turn
+        let q = &j["nodes"][3]["rotation"];
+        assert!((q[0].as_f64().unwrap() + (5f64).to_radians().sin()).abs() < 1e-6, "{q}");
+        assert_eq!(j["nodes"][4]["extensions"][LIGHTS]["light"], 0);
+        assert_eq!(j["extensions"][LIGHTS]["lights"][0]["spot"]["outerConeAngle"], 0.4);
+        assert!(j["extensionsUsed"].as_array().unwrap().contains(&json!(LIGHTS)));
+        assert_eq!(read_gltf(&bytes).unwrap().objects.len(), 2, "readers still see the meshes");
+        assert!(!String::from_utf8_lossy(json).contains("null"), "a zero scale writes no NaN rotation");
+    }
+
+    #[test]
+    fn writes_the_tree_skins_and_morph_targets() {
+        use crate::{Morph, Skin};
+        let turn = M4::from_rotation_translation(Quat::from_rotation_z(0.5), V3::new(1.0, 2.0, 3.0));
+        let tilt = M4::from_rotation_translation(Quat::from_rotation_x(0.3), V3::new(0.0, -2.0, 1.0));
+        let up = M4::from_translation(V3::new(0.0, 0.0, 1.0));
+        let cube = prim::cube(2.0);
+        let n = cube.verts.len();
+        let lamp = NodeKind::Light { kind: "point", color: [1.0; 3], intensity: 5.0, cone: None };
+        let mut d = Doc {
+            objects: vec![
+                Object { name: "Group".into(), matrix: turn, ..Default::default() },
+                Object { name: "Cam".into(), matrix: tilt, parent: Some(0), kind: Some(NodeKind::Camera { yfov: 0.7 }), ..Default::default() },
+                Object { name: "Lamp".into(), matrix: up, parent: Some(1), kind: Some(lamp), ..Default::default() },
+                Object { name: "Rig".into(), matrix: turn, ..Default::default() },
+                Object { name: "Root".into(), matrix: tilt, parent: Some(3), ..Default::default() },
+                Object { name: "Tip".into(), matrix: up, parent: Some(4), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let weights = cube.verts.iter().map(|p| if p.z > 0.0 { vec![(1, 1.0)] } else { vec![(0, 3.0), (1, 1.0), (9, 1.0)] }).collect();
+        let skin = Skin { joints: vec![(4, d.world(4).inverse()), (5, d.world(5).inverse())], weights };
+        let morph = Morph { name: "Bulge".into(), offsets: vec![V3::Z; n], weight: 0.25 };
+        d.objects.push(Object { name: "Body".into(), mesh: cube, skin: Some(skin), morphs: vec![morph], ..Default::default() });
+        d.anim = Some(crate::Anim { fps: 24.0, objects: vec![], weights: vec![vec![]; 6].into_iter().chain([vec![vec![0.0], vec![1.0]]]).collect() });
+        let bytes = write_glb(&d);
+        let (json, bin) = parse_glb(&bytes).unwrap();
+        let (j, bin): (Value, &[u8]) = (serde_json::from_slice(json).unwrap(), bin.unwrap());
+        assert_eq!(j["scenes"][0]["nodes"], json!([0, 3, 6]));
+        let parent = |k: usize| (0..7).find(|&p| j["nodes"][p]["children"].as_array().is_some_and(|c| c.contains(&json!(k))));
+        let world = |mut k: usize| {
+            let mut m = local_matrix(&j["nodes"][k]);
+            while let Some(p) = parent(k) {
+                (m, k) = (local_matrix(&j["nodes"][p]) * m, p);
+            }
+            m
+        };
+        for k in 0..7 {
+            // cameras and lights keep looking down their own -Z; everything else turns Y up whole
+            let want = if k == 1 || k == 2 { TO_Y_UP * d.world(k) } else { TO_Y_UP * d.world(k) * FROM_Y_UP };
+            assert!(world(k).abs_diff_eq(want, 1e-6), "node {k}: {} vs {want}", world(k));
+        }
+        let floats = |acc: &Value| {
+            let v = &j["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+            let at = v["byteOffset"].as_u64().unwrap() as usize;
+            bin[at..at + v["byteLength"].as_u64().unwrap() as usize].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64).collect::<Vec<_>>()
+        };
+        let skin = &j["skins"][0];
+        assert_eq!((&j["nodes"][6]["skin"], &skin["joints"]), (&json!(0), &json!([4, 5])));
+        let ibm = floats(&j["accessors"][skin["inverseBindMatrices"].as_u64().unwrap() as usize]);
+        for (k, joint) in [4, 5].into_iter().enumerate() {
+            let bind = M4::from_cols_slice(&ibm[16 * k..16 * k + 16]);
+            assert!((world(joint) * bind).abs_diff_eq(M4::IDENTITY, 1e-5), "joint {joint} is at its bind pose");
+        }
+        let prim = &j["meshes"][0]["primitives"][0];
+        let w = floats(&j["accessors"][prim["attributes"]["WEIGHTS_0"].as_u64().unwrap() as usize]);
+        assert!(w.chunks(4).all(|w| w == [1.0, 0.0, 0.0, 0.0] || w == [0.75, 0.25, 0.0, 0.0]), "{w:?}");
+        let target = &j["accessors"][prim["targets"][0]["POSITION"].as_u64().unwrap() as usize];
+        assert_eq!((target["min"][1].as_f64(), target["max"][1].as_f64()), (Some(1.0), Some(1.0)), "the offset turned Y up");
+        assert_eq!((&j["meshes"][0]["weights"], &j["meshes"][0]["extras"]["targetNames"]), (&json!([0.25]), &json!(["Bulge"])));
+        assert_eq!(j["animations"][0]["channels"][0]["target"], json!({"node": 6, "path": "weights"}));
+        let back = read_gltf(&bytes).unwrap();
+        assert_eq!(back.objects.len(), 1);
+        assert!(back.objects[0].matrix.abs_diff_eq(M4::IDENTITY, 1e-12), "the skinned mesh stays at the root");
     }
 
     #[test]

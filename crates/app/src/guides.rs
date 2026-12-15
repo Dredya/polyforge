@@ -15,6 +15,7 @@ const FILES: &[(&str, &str)] = &[
     ("selection", include_str!("../../../guides/selection.md")),
     ("materials", include_str!("../../../guides/materials.md")),
     ("scene", include_str!("../../../guides/scene.md")),
+    ("animation", include_str!("../../../guides/animation.md")),
     ("cleanup", include_str!("../../../guides/cleanup.md")),
     ("export", include_str!("../../../guides/export.md")),
     ("pipeline", include_str!("../../../guides/pipeline.md")),

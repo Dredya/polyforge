@@ -17,15 +17,33 @@ pub struct Scene {
     pub cursor: V3,
     /// Camera that `look` uses for its camera view.
     pub camera: Option<String>,
+    /// World colour (linear RGB): the background and the soft all-round light of rendered
+    /// previews. None is Blender's default, 0.05 grey.
+    pub world: Option<[f64; 3]>,
+    pub timeline: crate::anim::Timeline,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Data {
     Mesh(Mesh),
-    /// Lens in mm on Blender's default 36 mm sensor.
+    /// Lens in mm; the view's height spans 24 mm (Blender's sensor height, which is how
+    /// glTF's vertical field of view comes back into Blender).
     Camera { lens: f64 },
+    /// As Blender's lights: `power` in watts (point, spot) or W/m² (sun), linear RGB `color`,
+    /// the spot's full cone angle `spot_size` in degrees and its edge softness `spot_blend`.
+    Light { kind: LightKind, color: [f64; 3], power: f64, spot_size: f64, spot_blend: f64 },
+    /// Bones in the armature's own space, with their pose.
+    Armature { bones: Vec<crate::rig::Bone> },
     Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightKind {
+    Point,
+    Sun,
+    Spot,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +56,9 @@ pub struct Object {
     pub rotation: V3,
     pub scale: V3,
     pub parent: Option<String>,
+    /// The parent armature's bone this object hangs from (Blender's bone parenting); the
+    /// object's channels are then relative to the bone's posed frame at its head.
+    pub parent_bone: Option<String>,
     /// Material slots: names in `Scene::materials`; `Face::mat` indexes this list.
     pub materials: Vec<String>,
     pub modifiers: Vec<Modifier>,
@@ -45,6 +66,10 @@ pub struct Object {
     pub collection: Option<String>,
     /// Edit-mode selection of the mesh.
     pub sel: Sel,
+    /// Keyframes; the channels above hold their values at the scene's current frame.
+    pub anim: Vec<crate::anim::Track>,
+    /// Blender's relative shape keys on the mesh (the mesh itself is the basis).
+    pub shape_keys: Vec<crate::rig::ShapeKey>,
 }
 
 impl Default for Object {
@@ -56,11 +81,14 @@ impl Default for Object {
             rotation: V3::ZERO,
             scale: V3::ONE,
             parent: None,
+            parent_bone: None,
             materials: vec![],
             modifiers: vec![],
             visible: true,
             collection: None,
             sel: Sel::default(),
+            anim: vec![],
+            shape_keys: vec![],
         }
     }
 }
@@ -108,6 +136,8 @@ impl Object {
         match self.data {
             Data::Mesh(_) => "mesh",
             Data::Camera { .. } => "camera",
+            Data::Light { .. } => "light",
+            Data::Armature { .. } => "armature",
             Data::Empty => "empty",
         }
     }
@@ -116,7 +146,10 @@ impl Object {
     pub fn set_matrix(&mut self, m: &M4) {
         let (s, q, t) = m.to_scale_rotation_translation();
         self.location = t;
-        self.rotation = matrix_euler(q);
+        if q.is_finite() {
+            // a zero scale has no rotation to read; keep the old one
+            self.rotation = matrix_euler(q);
+        }
         self.scale = s;
     }
 }
@@ -159,16 +192,31 @@ impl Scene {
     }
 
     pub fn world_matrix(&self, i: usize) -> M4 {
-        let mut m = self.objects[i].local_matrix();
-        let mut cur = self.objects[i].parent.clone();
-        let mut guard = 0;
-        while let Some(p) = cur.and_then(|n| self.index(&n)) {
-            m = self.objects[p].local_matrix() * m;
-            cur = self.objects[p].parent.clone();
-            guard += 1;
-            if guard > 64 {
-                break;
+        self.chain_matrix(i, None)
+    }
+
+    /// Object to world at frame `at` (None: as the scene stands).
+    pub fn chain_matrix(&self, i: usize, at: Option<f64>) -> M4 {
+        let local = at.map_or_else(|| self.objects[i].local_matrix(), |f| crate::anim::Animated::local_matrix_at(&self.objects[i], f));
+        self.parent_matrix(i, at) * local
+    }
+
+    /// The frame object `i`'s channels are relative to: its parent's world matrix, through
+    /// the posed bone it hangs from if it has one (identity without a parent).
+    pub fn parent_matrix(&self, i: usize, at: Option<f64>) -> M4 {
+        let mut m = M4::IDENTITY;
+        let mut cur = i;
+        for _ in 0..64 {
+            let o = &self.objects[cur];
+            let Some(p) = o.parent.as_ref().and_then(|n| self.index(n)) else { break };
+            if let (Some(b), Data::Armature { bones }) = (&o.parent_bone, &self.objects[p].data)
+                && let Some(k) = crate::rig::bone_index(bones, b)
+            {
+                m = crate::rig::pose_matrix(bones, k, at) * m;
             }
+            let po = &self.objects[p];
+            m = at.map_or_else(|| po.local_matrix(), |f| crate::anim::Animated::local_matrix_at(po, f)) * m;
+            cur = p;
         }
         m
     }
@@ -190,29 +238,74 @@ impl Scene {
             .collect()
     }
 
-    /// The mesh as it looks with its modifiers applied, in object space.
+    /// The mesh as it looks with its shape keys and modifiers applied, in object space.
     pub fn evaluated(&self, i: usize) -> Res<Mesh> {
-        self.evaluated_depth(i, 0)
+        self.evaluated_with(i, &Eval::default())
     }
 
-    pub fn evaluated_depth(&self, i: usize, depth: usize) -> Res<Mesh> {
+    pub fn evaluated_with(&self, i: usize, e: &Eval) -> Res<Mesh> {
+        self.evaluated_depth(i, e, 0)
+    }
+
+    pub fn evaluated_depth(&self, i: usize, e: &Eval, depth: usize) -> Res<Mesh> {
         let o = &self.objects[i];
         let Some(base) = o.mesh() else { return Err(format!("'{}' is not a mesh (type: {})", o.name, o.kind())) };
         if depth > 8 {
             return Err(format!("modifiers on '{}' reference each other in a loop", o.name));
         }
         let mut m = base.clone();
-        for md in o.modifiers.iter().filter(|m| m.enabled) {
-            crate::modifiers::apply(self, i, md, &mut m, depth).map_err(|e| format!("modifier '{}' on '{}': {e}", md.name, o.name))?;
+        let values = e.shapes.clone().unwrap_or_else(|| o.shape_keys.iter().map(|k| k.value_at(e.at)).collect());
+        crate::rig::mix(&mut m, &o.shape_keys, &values);
+        for md in o.modifiers.iter().filter(|m| m.enabled && !(e.rest && m.kind == "armature")) {
+            crate::modifiers::apply(self, i, md, &mut m, depth, e.at).map_err(|e| format!("modifier '{}' on '{}': {e}", md.name, o.name))?;
             m.fill_missing_uvs();
         }
         Ok(m)
     }
 
-    /// Objects whose parent chain includes `name`.
+    /// Whether the evaluated mesh changes over time: animated shape keys, an armature with
+    /// moving bones, or a boolean with a moving cutter.
+    pub fn deforms(&self, i: usize) -> bool {
+        self.deforms_depth(i, 0)
+    }
+
+    fn deforms_depth(&self, i: usize, depth: usize) -> bool {
+        let o = &self.objects[i];
+        let other = |m: &Modifier, key: &str| m.params.get(key).and_then(Value::as_str).and_then(|n| self.index(n));
+        depth < 8
+            && (o.shape_keys.iter().any(|k| !k.keys.is_empty())
+                || o.modifiers.iter().filter(|m| m.enabled).any(|m| match m.kind.as_str() {
+                    "armature" => other(m, "armature").is_some_and(|j| self.objects[j].has_keys() || self.moves(j) || self.moves(i)),
+                    "boolean" => other(m, "with").is_some_and(|j| self.moves(j) || self.moves(i) || self.deforms_depth(j, depth + 1)),
+                    _ => false,
+                }))
+    }
+
+    /// The object and its parents, nearest first.
+    pub fn lineage(&self, i: usize) -> Vec<usize> {
+        let mut out = vec![i];
+        while let Some(p) = self.objects[*out.last().unwrap()].parent.as_ref().and_then(|n| self.index(n)) {
+            if out.contains(&p) || out.len() > 64 {
+                break;
+            }
+            out.push(p);
+        }
+        out
+    }
+
+    /// The direct children of `name`.
     pub fn children(&self, name: &str) -> Vec<usize> {
         (0..self.objects.len()).filter(|&i| self.objects[i].parent.as_deref() == Some(name)).collect()
     }
+}
+
+/// How to evaluate a mesh: at a frame, with chosen shape key values, or in its rest pose
+/// (armature modifiers skipped).
+#[derive(Clone, Debug, Default)]
+pub struct Eval {
+    pub at: Option<f64>,
+    pub shapes: Option<Vec<f64>>,
+    pub rest: bool,
 }
 
 /// Snapshot undo: every `run` call is one step.
